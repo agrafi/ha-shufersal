@@ -19,7 +19,7 @@
       },
       "cookies": {
         "title": "Sign in with browser cookies",
-        "description": "Paste the Cookie header from a signed-in www.shufersal.co.il browser session (must include accjwt). Addresses and PII are never stored.",
+        "description": "Paste the Cookie header from a signed-in Shufersal Online browser session (must include accjwt). Addresses and PII are never stored.",
         "data": {
           "account_label": "Account label",
           "cookie_header": "Cookie header"
@@ -43,7 +43,7 @@
       }
     },
     "error": {
-      "cannot_connect": "Unable to reach www.shufersal.co.il. Check your internet connection and try again.",
+      "cannot_connect": "Unable to reach Shufersal Online. Check your internet connection and try again.",
       "invalid_auth": "Authentication failed. Check your email/password or paste a fresh Cookie header.",
       "blocked": "Shufersal blocked the request (WAF or CAPTCHA). Try again later or use Browser Cookie authentication.",
       "invalid_cookies": "Cookie header could not be parsed. Paste the full Cookie header containing name=value pairs.",
