@@ -1,0 +1,134 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect Shufersal Online",
+        "description": "Choose how to authenticate with your Shufersal Online account. Browser cookie login works even if OTP or CAPTCHA is enabled on your account.",
+        "menu_options": {
+          "credentials": "Email and password",
+          "cookies": "Browser Cookie header (accjwt)"
+        }
+      },
+      "credentials": {
+        "title": "Sign in with email & password",
+        "description": "Enter your Shufersal Online account email and password. Checkout and payment actions are never performed by this integration.",
+        "data": {
+          "username": "Email address",
+          "password": "Password"
+        }
+      },
+      "cookies": {
+        "title": "Sign in with browser cookies",
+        "description": "Paste the Cookie header from a signed-in www.shufersal.co.il browser session (must include accjwt). Addresses and PII are never stored.",
+        "data": {
+          "account_label": "Account label",
+          "cookie_header": "Cookie header"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate Shufersal Online",
+        "description": "Your Shufersal Online session expired. Choose how you would like to sign in again.",
+        "menu_options": {
+          "credentials": "Email and password",
+          "cookies": "Browser Cookie header (accjwt)"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Shufersal Online",
+        "description": "Update your Shufersal Online authentication method or credentials.",
+        "menu_options": {
+          "credentials": "Email and password",
+          "cookies": "Browser Cookie header (accjwt)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Unable to reach www.shufersal.co.il. Check your internet connection and try again.",
+      "invalid_auth": "Authentication failed. Check your email/password or paste a fresh Cookie header.",
+      "blocked": "Shufersal blocked the request (WAF or CAPTCHA). Try again later or use Browser Cookie authentication.",
+      "invalid_cookies": "Cookie header could not be parsed. Paste the full Cookie header containing name=value pairs.",
+      "invalid_url": "Invalid Shufersal base URL.",
+      "unknown": "Unexpected error occurred."
+    },
+    "abort": {
+      "already_configured": "This Shufersal account is already configured.",
+      "reauth_successful": "Re-authentication succeeded.",
+      "reconfigure_successful": "Configuration updated."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Shufersal Online options",
+        "description": "Configure default barcode scan routing, fallback shopping list, and cart polling interval.",
+        "data": {
+          "scan_mode": "Default barcode scan destination",
+          "shopping_list_entity": "Shopping list (target / fallback)",
+          "scan_interval": "Cart refresh interval (seconds)",
+          "openfoodfacts_fallback": "Look up unknown barcodes in Open Food Facts"
+        }
+      }
+    },
+    "error": {
+      "invalid_shopping_list": "Cannot select a Shufersal cart To-Do entity as the shopping list target or fallback. Please choose a separate Home Assistant To-Do list."
+    }
+  },
+  "selector": {
+    "scan_mode": {
+      "options": {
+        "direct_to_cart": "Direct to Shufersal cart (automatic fallback to shopping list)",
+        "shopping_list": "Shopping list only",
+        "both": "Both Shufersal cart and shopping list"
+      }
+    }
+  },
+  "entity": {
+    "todo": {
+      "shufersal_cart": {
+        "name": "Cart"
+      }
+    },
+    "sensor": {
+      "cart_total": {
+        "name": "Cart total"
+      },
+      "cart_savings": {
+        "name": "Cart savings"
+      },
+      "cart_items": {
+        "name": "Cart items"
+      },
+      "active_order": {
+        "name": "Active order"
+      },
+      "selected_delivery_slot": {
+        "name": "Selected delivery slot"
+      },
+      "last_scanned_product": {
+        "name": "Last scanned product"
+      },
+      "learned_products": {
+        "name": "Learned products"
+      }
+    },
+    "binary_sensor": {
+      "session_active": {
+        "name": "Session active"
+      },
+      "has_active_order": {
+        "name": "Has active order"
+      }
+    },
+    "button": {
+      "sync_shopping_list": {
+        "name": "Sync shopping list to cart"
+      },
+      "refresh_cart": {
+        "name": "Refresh cart"
+      },
+      "import_order_history": {
+        "name": "Import order history"
+      }
+    }
+  }
+}

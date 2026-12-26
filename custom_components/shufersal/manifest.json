@@ -1,0 +1,13 @@
+{
+  "domain": "shufersal",
+  "name": "Shufersal Online",
+  "after_dependencies": ["frontend", "http"],
+  "codeowners": ["@agrafi"],
+  "config_flow": true,
+  "documentation": "https://github.com/agrafi/ha-shufersal",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/agrafi/ha-shufersal/issues",
+  "requirements": [],
+  "version": "1.0.0"
+}

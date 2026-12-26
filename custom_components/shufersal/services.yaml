@@ -1,0 +1,199 @@
+scan_barcode:
+  name: Scan barcode
+  description: >-
+    Resolve a scanned barcode (learned catalog, order history, Shufersal SKU, or
+    Open Food Facts) and add it directly to the Shufersal cart, to the shopping
+    list, or both — with automatic fallback to the shopping list if unavailable.
+  fields:
+    barcode:
+      name: Barcode
+      description: EAN-13, EAN-8, UPC-A, or Shufersal SKU digits.
+      required: true
+      example: "7290000066318"
+      selector:
+        text:
+    quantity:
+      name: Quantity
+      description: Number of units to add (1–99).
+      required: false
+      default: 1
+      example: 1
+      selector:
+        number:
+          min: 1
+          max: 99
+          mode: box
+    target:
+      name: Destination override
+      description: Override the configured default scan destination for this scan.
+      required: false
+      selector:
+        select:
+          options:
+            - label: Direct to Shufersal cart (fallback to shopping list)
+              value: direct_to_cart
+            - label: Shopping list only
+              value: shopping_list
+            - label: Both Shufersal cart and shopping list
+              value: both
+    entry_id:
+      name: Config entry ID
+      description: Optional config entry ID when multiple Shufersal accounts are configured.
+      required: false
+      selector:
+        text:
+
+search_products:
+  name: Search products
+  description: Search the Shufersal Online catalog and return matching products.
+  fields:
+    query:
+      name: Query
+      description: Hebrew or English product query or SKU.
+      required: true
+      example: "חלב תנובה 3%"
+      selector:
+        text:
+    limit:
+      name: Result limit
+      description: Maximum number of products to return (1–25).
+      required: false
+      default: 8
+      example: 8
+      selector:
+        number:
+          min: 1
+          max: 25
+          mode: box
+    entry_id:
+      name: Config entry ID
+      description: Optional config entry ID when multiple Shufersal accounts are configured.
+      required: false
+      selector:
+        text:
+
+add_to_cart:
+  name: Add to cart
+  description: Add or increment a BY_UNIT product directly in the Shufersal Online cart.
+  fields:
+    product_code:
+      name: Product code
+      description: Shufersal product code (for example P_66318).
+      required: false
+      example: "P_66318"
+      selector:
+        text:
+    barcode:
+      name: Barcode
+      description: EAN barcode to resolve if product_code is not provided.
+      required: false
+      example: "7290000066318"
+      selector:
+        text:
+    quantity:
+      name: Quantity
+      description: Number of units to add or set (1–99).
+      required: false
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 99
+          mode: box
+    increment:
+      name: Increment existing quantity
+      description: If true, adds quantity to an existing cart line; if false, sets exact quantity.
+      required: false
+      default: true
+      selector:
+        boolean:
+    entry_id:
+      name: Config entry ID
+      description: Optional config entry ID when multiple Shufersal accounts are configured.
+      required: false
+      selector:
+        text:
+
+sync_shopping_list:
+  name: Sync shopping list to cart
+  description: >-
+    Match uncompleted items from a Home Assistant To-Do shopping list against
+    learned products and Shufersal search, adding unambiguous in-stock unit items
+    to the Shufersal cart.
+  fields:
+    todo_entity_id:
+      name: Shopping list entity
+      description: Home Assistant To-Do entity to sync (defaults to configured shopping list).
+      required: false
+      example: "todo.shopping_list"
+      selector:
+        entity:
+          domain: todo
+    mark_completed:
+      name: Mark synced items completed
+      description: Mark items completed on the To-Do list once added to or found in the cart.
+      required: false
+      default: true
+      selector:
+        boolean:
+    entry_id:
+      name: Config entry ID
+      description: Optional config entry ID when multiple Shufersal accounts are configured.
+      required: false
+      selector:
+        text:
+
+learn_barcode:
+  name: Learn barcode
+  description: Save a custom barcode to Shufersal product mapping in the local catalog.
+  fields:
+    barcode:
+      name: Barcode
+      description: Barcode digits to remember.
+      required: true
+      example: "7290000066318"
+      selector:
+        text:
+    product_code:
+      name: Shufersal product code
+      description: Shufersal product code (for example P_66318).
+      required: false
+      example: "P_66318"
+      selector:
+        text:
+    product_name:
+      name: Product name
+      description: Friendly Hebrew or English product name.
+      required: false
+      example: "חלב תנובה 3% קרטון 1 ליטר"
+      selector:
+        text:
+    entry_id:
+      name: Config entry ID
+      description: Optional config entry ID when multiple Shufersal accounts are configured.
+      required: false
+      selector:
+        text:
+
+import_order_history:
+  name: Import order history
+  description: >-
+    Scan recent Shufersal orders and teach their purchased products and barcodes
+    to the local catalog for instant barcode and shopping-list matching.
+  fields:
+    max_orders:
+      name: Maximum orders to scan
+      description: Number of recent orders to inspect (1–20).
+      required: false
+      default: 10
+      selector:
+        number:
+          min: 1
+          max: 20
+          mode: box
+    entry_id:
+      name: Config entry ID
+      description: Optional config entry ID when multiple Shufersal accounts are configured.
+      required: false
+      selector:
+        text:

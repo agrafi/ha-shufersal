@@ -1,0 +1,134 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "חיבור שופרסל אונליין",
+        "description": "בחר כיצד להתחבר לחשבון שופרסל אונליין. התחברות באמצעות עוגיות דפדפן עובדת גם כאשר מופעל אימות דו-שלבי (OTP) או CAPTCHA.",
+        "menu_options": {
+          "credentials": "אימייל וסיסמה",
+          "cookies": "כותרת Cookie מהדפדפן (accjwt)"
+        }
+      },
+      "credentials": {
+        "title": "התחברות עם אימייל וסיסמה",
+        "description": "הזן את האימייל והסיסמה של חשבון שופרסל אונליין. האינטגרציה לעולם אינה מבצעת תשלום או שליחת הזמנה.",
+        "data": {
+          "username": "כתובת אימייל",
+          "password": "סיסמה"
+        }
+      },
+      "cookies": {
+        "title": "התחברות עם עוגיות דפדפן",
+        "description": "הדבק את כותרת ה-Cookie מהדפדפן לאחר התחברות ל-www.shufersal.co.il (חייבת לכלול accjwt). כתובות ומידע אישי לעולם אינם נשמרים.",
+        "data": {
+          "account_label": "שם החשבון",
+          "cookie_header": "כותרת Cookie"
+        }
+      },
+      "reauth_confirm": {
+        "title": "אימות מחדש לשופרסל אונליין",
+        "description": "פג תוקף ההתחברות לשופרסל אונליין. בחר כיצד להתחבר מחדש.",
+        "menu_options": {
+          "credentials": "אימייל וסיסמה",
+          "cookies": "כותרת Cookie מהדפדפן (accjwt)"
+        }
+      },
+      "reconfigure": {
+        "title": "הגדרה מחדש של שופרסל אונליין",
+        "description": "עדכן את שיטת ההתחברות או פרטי הגישה לחשבון שופרסל אונליין.",
+        "menu_options": {
+          "credentials": "אימייל וסיסמה",
+          "cookies": "כותרת Cookie מהדפדפן (accjwt)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "לא ניתן להתחבר ל-www.shufersal.co.il. בדוק את חיבור האינטרנט ונסה שוב.",
+      "invalid_auth": "ההתחברות נכשלה. בדוק את האימייל/סיסמה או הדבק כותרת Cookie עדכנית.",
+      "blocked": "שופרסל חסם את הבקשה (WAF או CAPTCHA). נסה מאוחר יותר או התחבר באמצעות עוגיות דפדפן.",
+      "invalid_cookies": "לא ניתן לפענח את כותרת ה-Cookie. הדבק מחרוזת תקינה בפורמט name=value.",
+      "invalid_url": "כתובת שופרסל אינה תקינה.",
+      "unknown": "אירעה שגיאה בלתי צפויה."
+    },
+    "abort": {
+      "already_configured": "חשבון שופרסל זה כבר מוגדר.",
+      "reauth_successful": "האימות מחדש הצליח.",
+      "reconfigure_successful": "ההגדרות עודכנו בהצלחה."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "אפשרויות שופרסל אונליין",
+        "description": "הגדר את יעד ברירת המחדל לסריקת ברקודים, רשימת הקניות לגיבוי ותדירות רענון העגלה.",
+        "data": {
+          "scan_mode": "יעד ברירת מחדל לסריקת ברקוד",
+          "shopping_list_entity": "רשימת קניות (יעד / גיבוי אוטומטי)",
+          "scan_interval": "תדירות רענון עגלה (שניות)",
+          "openfoodfacts_fallback": "חפש ברקודים לא מוכרים ב-Open Food Facts"
+        }
+      }
+    },
+    "error": {
+      "invalid_shopping_list": "לא ניתן לבחור ישות עגלת שופרסל כרשימת קניות ליעד או גיבוי. יש לבחור רשימת קניות נפרדת ב-Home Assistant."
+    }
+  },
+  "selector": {
+    "scan_mode": {
+      "options": {
+        "direct_to_cart": "ישירות לעגלת שופרסל (גיבוי אוטומטי לרשימת קניות)",
+        "shopping_list": "רשימת קניות בלבד",
+        "both": "גם לעגלת שופרסל וגם לרשימת הקניות"
+      }
+    }
+  },
+  "entity": {
+    "todo": {
+      "shufersal_cart": {
+        "name": "עגלת קניות"
+      }
+    },
+    "sensor": {
+      "cart_total": {
+        "name": "סך לתשלום בעגלה"
+      },
+      "cart_savings": {
+        "name": "חיסכון בעגלה"
+      },
+      "cart_items": {
+        "name": "פריטים בעגלה"
+      },
+      "active_order": {
+        "name": "הזמנה פעילה"
+      },
+      "selected_delivery_slot": {
+        "name": "מועד משלוח נבחר"
+      },
+      "last_scanned_product": {
+        "name": "מוצר אחרון שנסרק"
+      },
+      "learned_products": {
+        "name": "מוצרים שנלמדו"
+      }
+    },
+    "binary_sensor": {
+      "session_active": {
+        "name": "חיבור פעיל"
+      },
+      "has_active_order": {
+        "name": "קיימת הזמנה פעילה"
+      }
+    },
+    "button": {
+      "sync_shopping_list": {
+        "name": "סנכרן רשימת קניות לעגלה"
+      },
+      "refresh_cart": {
+        "name": "רענן עגלה"
+      },
+      "import_order_history": {
+        "name": "ייבא היסטוריית הזמנות"
+      }
+    }
+  }
+}

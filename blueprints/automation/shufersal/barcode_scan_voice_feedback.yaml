@@ -1,0 +1,76 @@
+blueprint:
+  name: Shufersal Barcode Scan Voice Feedback
+  description: >-
+    Announces every scanned Shufersal barcode (added to cart or fallback to
+    shopping list) via Home Assistant TTS in Hebrew or English.
+  domain: automation
+  source_url: https://github.com/agrafi/ha-shufersal/blob/main/blueprints/automation/shufersal/barcode_scan_voice_feedback.yaml
+  input:
+    tts_entity:
+      name: TTS engine entity
+      description: Text-to-speech entity (for example tts.google_translate_en_com or tts.piper).
+      selector:
+        entity:
+          domain: tts
+    media_player:
+      name: Media player
+      description: Kitchen speaker or tablet media player to announce scan feedback.
+      selector:
+        entity:
+          domain: media_player
+    message_language:
+      name: Message language
+      description: Choose whether to speak the Hebrew (message_he) or English (message) scan feedback.
+      default: he
+      selector:
+        select:
+          options:
+            - label: Hebrew (עברית)
+              value: he
+            - label: English
+              value: en
+    language:
+      name: TTS language (optional)
+      description: >-
+        Optional language code passed to tts.speak (for example 'he' or 'en-US').
+        Leave empty to use the TTS engine's default voice/locale (recommended for Piper).
+      default: ""
+      selector:
+        text:
+
+mode: queued
+max: 5
+
+triggers:
+  - trigger: event
+    event_type: shufersal_barcode_scanned
+
+variables:
+  selected_msg_lang: !input message_language
+  tts_lang: !input language
+  spoken_message: >-
+    {% if selected_msg_lang == 'he' %}
+      {{ trigger.event.data.message_he | default(trigger.event.data.message, true) }}
+    {% else %}
+      {{ trigger.event.data.message | default(trigger.event.data.message_he, true) }}
+    {% endif %}
+
+actions:
+  - if:
+      - condition: template
+        value_template: "{{ (tts_lang | string | trim) != '' }}"
+    then:
+      - action: tts.speak
+        target:
+          entity_id: !input tts_entity
+        data:
+          media_player_entity_id: !input media_player
+          language: "{{ tts_lang | string | trim }}"
+          message: "{{ spoken_message }}"
+    else:
+      - action: tts.speak
+        target:
+          entity_id: !input tts_entity
+        data:
+          media_player_entity_id: !input media_player
+          message: "{{ spoken_message }}"

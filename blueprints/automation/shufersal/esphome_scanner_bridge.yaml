@@ -1,0 +1,80 @@
+blueprint:
+  name: Shufersal ESPHome / USB Barcode Scanner Bridge
+  description: >-
+    Forwards barcodes scanned by an ESPHome, MQTT, or USB HID text/sensor entity
+    directly to shufersal.scan_barcode.
+  domain: automation
+  source_url: https://github.com/agrafi/ha-shufersal/blob/main/blueprints/automation/shufersal/esphome_scanner_bridge.yaml
+  input:
+    scanner_entity:
+      name: Barcode scanner entity
+      description: Sensor or text entity that updates with the scanned barcode digits.
+      selector:
+        entity:
+          domain:
+            - sensor
+            - text
+            - input_text
+    target_mode:
+      name: Destination override
+      description: Choose whether to use the integration default or override per scanner.
+      default: default
+      selector:
+        select:
+          options:
+            - label: Integration default (direct to cart + fallback)
+              value: default
+            - label: Direct to Shufersal cart
+              value: direct_to_cart
+            - label: Shopping list only
+              value: shopping_list
+            - label: Both cart and shopping list
+              value: both
+    quantity:
+      name: Default quantity per scan
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 10
+          mode: box
+
+mode: queued
+max: 10
+
+triggers:
+  - trigger: state
+    entity_id: !input scanner_entity
+    not_from:
+      - "unknown"
+      - "unavailable"
+
+conditions:
+  - condition: template
+    value_template: >-
+      {{ trigger.to_state is not none
+         and trigger.from_state is not none
+         and trigger.to_state.state != trigger.from_state.state
+         and trigger.to_state.state not in ('', 'unknown', 'unavailable', 'none')
+         and (trigger.to_state.state | regex_replace('[^0-9]', '') | length) >= 4 }}
+
+variables:
+  mode_override: !input target_mode
+  scan_qty: !input quantity
+
+actions:
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: "{{ mode_override == 'default' }}"
+        sequence:
+          - action: shufersal.scan_barcode
+            data:
+              barcode: "{{ trigger.to_state.state }}"
+              quantity: "{{ scan_qty }}"
+    default:
+      - action: shufersal.scan_barcode
+        data:
+          barcode: "{{ trigger.to_state.state }}"
+          quantity: "{{ scan_qty }}"
+          target: "{{ mode_override }}"
