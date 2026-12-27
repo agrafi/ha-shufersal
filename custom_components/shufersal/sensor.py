@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -19,12 +20,51 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import ShufersalConfigEntry
-from .const import DOMAIN
+from .const import DEFAULT_BASE_URL, DOMAIN, SITE_PREFIX
 from .coordinator import ShufersalCoordinator, ShufersalData
 
 
 MAX_STATE_LENGTH = 255
 MAX_CART_LINES_ATTR = 50
+
+
+def _build_cart_items_attrs(
+    coordinator: ShufersalCoordinator, data: ShufersalData
+) -> dict[str, Any]:
+    """Build rich cart_items sensor attributes with product URLs, images, and attribution."""
+    store = coordinator.store
+    lines_out: list[dict[str, Any]] = []
+    for line in data.cart_lines[:MAX_CART_LINES_ATTR]:
+        cached = store.lookup_product_code(line.product_code)
+        image_url = (
+            line.image_url
+            or (cached.get("image_url") if cached else None)
+            or store.get_product_image(line.product_code)
+        )
+        attribution = store.get_cart_attribution(line.product_code)
+        added_by = attribution.get("added_by") if attribution else None
+        updated_by = list(attribution.get("updated_by") or []) if attribution else []
+        lines_out.append(
+            {
+                "code": line.product_code,
+                "name": line.name,
+                "quantity": line.quantity,
+                "selling_method": line.selling_method,
+                "line_total": line.line_total,
+                "product_url": (
+                    f"{DEFAULT_BASE_URL}{SITE_PREFIX}/p/"
+                    f"{quote(line.product_code, safe='')}"
+                ),
+                "image_url": image_url,
+                "added_by": added_by,
+                "updated_by": updated_by,
+            }
+        )
+    return {
+        "line_count": len(data.cart_lines),
+        "truncated": len(data.cart_lines) > MAX_CART_LINES_ATTR,
+        "lines": lines_out,
+    }
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -33,6 +73,9 @@ class ShufersalSensorEntityDescription(SensorEntityDescription):
 
     value_fn: Callable[[ShufersalData], Any]
     attrs_fn: Callable[[ShufersalData], dict[str, Any]] | None = None
+    coord_attrs_fn: (
+        Callable[[ShufersalCoordinator, ShufersalData], dict[str, Any]] | None
+    ) = None
 
 
 SENSORS: tuple[ShufersalSensorEntityDescription, ...] = (
@@ -62,20 +105,7 @@ SENSORS: tuple[ShufersalSensorEntityDescription, ...] = (
         translation_key="cart_items",
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: data.cart_summary.item_count,
-        attrs_fn=lambda data: {
-            "line_count": len(data.cart_lines),
-            "truncated": len(data.cart_lines) > MAX_CART_LINES_ATTR,
-            "lines": [
-                {
-                    "code": line.product_code,
-                    "name": line.name,
-                    "qty": line.quantity,
-                    "total": line.line_total,
-                    "selling_method": line.selling_method,
-                }
-                for line in data.cart_lines[:MAX_CART_LINES_ATTR]
-            ],
-        },
+        coord_attrs_fn=_build_cart_items_attrs,
     ),
     ShufersalSensorEntityDescription(
         key="active_order",
@@ -183,6 +213,12 @@ class ShufersalSensorEntity(
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
         """Return additional sensor attributes."""
-        if not self.coordinator.data or self.entity_description.attrs_fn is None:
+        if not self.coordinator.data:
+            return None
+        if self.entity_description.coord_attrs_fn is not None:
+            return self.entity_description.coord_attrs_fn(
+                self.coordinator, self.coordinator.data
+            )
+        if self.entity_description.attrs_fn is None:
             return None
         return self.entity_description.attrs_fn(self.coordinator.data)

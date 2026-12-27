@@ -37,10 +37,12 @@ from .const import (
     CONF_SCAN_MODE,
     DEFAULT_OPENFOODFACTS_FALLBACK,
     DEFAULT_SCAN_MODE,
+    DEFAULT_SEARCH_LIMIT,
     DEFAULT_SHOPPING_LIST_ENTITY,
     DOMAIN,
     EVENT_BARCODE_SCANNED,
     MAX_QUANTITY,
+    MAX_REMOVE_CODES,
     MAX_SEARCH_LIMIT,
     MIN_QUANTITY,
     MIN_SEARCH_LIMIT,
@@ -177,6 +179,16 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
         if cart_summary.item_count == 0 and cart_lines:
             cart_summary.item_count = sum(max(1, line.quantity) for line in cart_lines)
 
+        store_changed = self.store.prune_cart_attribution(
+            {line.product_code for line in cart_lines}
+        )
+        for line in cart_lines:
+            if line.image_url:
+                if self.store.cache_product_image(line.product_code, line.image_url):
+                    store_changed = True
+        if store_changed:
+            await self.store.async_save()
+
         return ShufersalData(
             session_active=True,
             cart_lines=cart_lines,
@@ -245,11 +257,11 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
         return summary
 
     async def async_search_products(
-        self, query: str, limit: int = 8
+        self, query: str, limit: int = DEFAULT_SEARCH_LIMIT
     ) -> dict[str, Any]:
         """Search Shufersal products, prioritizing previously ordered items first."""
         clamped_limit = max(MIN_SEARCH_LIMIT, min(MAX_SEARCH_LIMIT, int(limit)))
-        fetch_limit = min(max(clamped_limit * 2, 12), MAX_SEARCH_LIMIT)
+        fetch_limit = min(max(clamped_limit * 2, 20), 40)
         try:
             products = await self.client.async_search_products(
                 query, limit=fetch_limit
@@ -257,9 +269,15 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
         except ShufersalAuthError:
             self._handle_interactive_auth_error()
             raise
+        store_changed = False
         for prod in products:
             if self.store.is_known_product(prod.code, barcode=prod.barcode):
                 prod.previously_ordered = True
+            if prod.image_url:
+                if self.store.cache_product_image(prod.code, prod.image_url):
+                    store_changed = True
+        if store_changed:
+            await self.store.async_save()
         products.sort(key=lambda prod: not prod.previously_ordered)
         products = products[:clamped_limit]
         return {
@@ -291,6 +309,7 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
         barcode: str | None = None,
         quantity: int = 1,
         increment: bool = True,
+        actor_name: str | None = None,
     ) -> dict[str, Any]:
         """Add or increment a BY_UNIT product in the Shufersal cart under lock."""
         qty = max(MIN_QUANTITY, min(MAX_QUANTITY, int(quantity)))
@@ -298,6 +317,7 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
         resolved_name = ""
         known_selling_method: str | None = None
         known_in_stock: bool | None = None
+        discovered_image_url: str | None = None
 
         try:
             if not resolved_code and barcode:
@@ -322,6 +342,7 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
                     resolved_name = prod.name
                     known_selling_method = prod.selling_method
                     known_in_stock = prod.in_stock
+                    discovered_image_url = prod.image_url
                     await self.store.async_learn_product(
                         prod.code,
                         prod.name,
@@ -330,6 +351,7 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
                         price=prod.price,
                         selling_method=prod.selling_method,
                         in_stock=prod.in_stock,
+                        image_url=prod.image_url,
                         source="scan",
                     )
 
@@ -366,6 +388,7 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
                         resolved_name = resolved_name or live_check.name
                         known_selling_method = live_check.selling_method
                         known_in_stock = live_check.in_stock
+                        discovered_image_url = discovered_image_url or live_check.image_url
 
             self._validate_unit_and_stock(
                 resolved_name or resolved_code,
@@ -383,6 +406,14 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
                     ),
                     None,
                 )
+                is_new_line = existing is None
+                store_changed = False
+                if is_new_line:
+                    # Prune stale attribution if the item left the cart externally
+                    if self.store.prune_cart_attribution(
+                        {line.product_code for line in current_lines}
+                    ):
+                        store_changed = True
                 if existing is not None:
                     self._validate_unit_and_stock(
                         existing.name or resolved_name or resolved_code,
@@ -413,6 +444,23 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
                 if updated_line and updated_line.name:
                     resolved_name = updated_line.name
 
+                line_img = (
+                    (updated_line.image_url if updated_line else None)
+                    or discovered_image_url
+                )
+                if line_img and self.store.cache_product_image(resolved_code, line_img):
+                    store_changed = True
+                if actor_name and self.store.record_cart_actor(
+                    resolved_code, actor_name, is_new_line=is_new_line
+                ):
+                    store_changed = True
+                if self.store.prune_cart_attribution(
+                    {line.product_code for line in updated_lines}
+                ):
+                    store_changed = True
+                if store_changed:
+                    await self.store.async_save()
+
                 summary = await self._async_refresh_summary_best_effort(updated_lines)
                 self._publish_state(
                     cart_lines=updated_lines, cart_summary=summary, session_active=True
@@ -429,14 +477,29 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
         }
 
     async def async_set_cart_item_quantity(
-        self, product_code: str, quantity: int
+        self,
+        product_code: str,
+        quantity: int,
+        *,
+        actor_name: str | None = None,
     ) -> list[CartLine]:
         """Set exact quantity (or 0 to remove) for a cart item under lock."""
+        target_qty = max(0, min(MAX_QUANTITY, int(quantity)))
         try:
             async with self._cart_lock:
                 updated_lines = await self.client.async_set_quantity(
-                    product_code, max(0, min(MAX_QUANTITY, int(quantity)))
+                    product_code, target_qty
                 )
+                store_changed = self.store.prune_cart_attribution(
+                    {line.product_code for line in updated_lines}
+                )
+                if target_qty > 0 and actor_name:
+                    if self.store.record_cart_actor(
+                        product_code, actor_name, is_new_line=False
+                    ):
+                        store_changed = True
+                if store_changed:
+                    await self.store.async_save()
                 summary = await self._async_refresh_summary_best_effort(updated_lines)
                 self._publish_state(
                     cart_lines=updated_lines, cart_summary=summary, session_active=True
@@ -446,9 +509,81 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
             self._handle_interactive_auth_error()
             raise
 
-    async def async_remove_cart_item(self, product_code: str) -> list[CartLine]:
+    async def async_remove_cart_item(
+        self, product_code: str, *, actor_name: str | None = None
+    ) -> list[CartLine]:
         """Remove a cart line item under lock."""
-        return await self.async_set_cart_item_quantity(product_code, 0)
+        return await self.async_set_cart_item_quantity(
+            product_code, 0, actor_name=actor_name
+        )
+
+    async def async_remove_from_cart(
+        self,
+        product_codes: list[str],
+        *,
+        actor_name: str | None = None,
+    ) -> dict[str, list[str]]:
+        """Remove one or more items sequentially from the Shufersal cart under lock."""
+        _ = actor_name
+        cleaned_codes: list[str] = []
+        seen: set[str] = set()
+        for raw in product_codes or []:
+            code = str(raw or "").strip()
+            if code and code not in seen:
+                seen.add(code)
+                cleaned_codes.append(code)
+        if not cleaned_codes:
+            raise HomeAssistantError("At least one product_code must be provided")
+        if len(cleaned_codes) > MAX_REMOVE_CODES:
+            raise HomeAssistantError(
+                f"Cannot remove more than {MAX_REMOVE_CODES} products in a single call"
+            )
+
+        removed: list[str] = []
+        failed: list[str] = []
+        latest_lines: list[CartLine] | None = None
+
+        try:
+            async with self._cart_lock:
+                for code in cleaned_codes:
+                    try:
+                        latest_lines = await self.client.async_set_quantity(code, 0)
+                        removed.append(code)
+                    except (ShufersalAuthError, ShufersalBlockedError):
+                        raise
+                    except ShufersalError as err:
+                        _LOGGER.warning(
+                            "Failed to remove %s from Shufersal cart: %s", code, err
+                        )
+                        failed.append(code)
+
+                if latest_lines is None:
+                    try:
+                        latest_lines = await self.client.async_get_cart_lines()
+                    except ShufersalError:
+                        latest_lines = (
+                            list(self.data.cart_lines) if self.data else []
+                        )
+
+                if self.store.prune_cart_attribution(
+                    {line.product_code for line in latest_lines}
+                ):
+                    await self.store.async_save()
+
+                summary = await self._async_refresh_summary_best_effort(latest_lines)
+                self._publish_state(
+                    cart_lines=latest_lines,
+                    cart_summary=summary,
+                    session_active=True,
+                )
+        except ShufersalAuthError:
+            self._handle_interactive_auth_error()
+            raise
+
+        return {
+            "removed": removed,
+            "failed": failed,
+        }
 
     async def _async_add_to_shopping_list(self, item_text: str) -> bool:
         """Append an item to the configured Home Assistant shopping list todo entity."""
@@ -491,6 +626,7 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
         *,
         quantity: int = 1,
         target: str | None = None,
+        actor_name: str | None = None,
     ) -> dict[str, Any]:
         """Resolve a scanned barcode and route to Shufersal cart, shopping list, or both.
 
@@ -558,6 +694,7 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
                     price=live_prod.price,
                     selling_method=live_prod.selling_method,
                     in_stock=live_prod.in_stock,
+                    image_url=live_prod.image_url,
                     source="scan",
                 )
 
@@ -683,7 +820,10 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
             else:
                 try:
                     add_res = await self.async_add_to_cart(
-                        product_code=product_code, quantity=qty, increment=True
+                        product_code=product_code,
+                        quantity=qty,
+                        increment=True,
+                        actor_name=actor_name,
                     )
                     if add_res.get("product_name"):
                         product_name = str(add_res["product_name"])
@@ -771,6 +911,7 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
         *,
         todo_entity_id: str | None = None,
         mark_completed: bool = True,
+        actor_name: str | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         """Sync uncompleted items from a Home Assistant todo list into Shufersal cart."""
         entity_id = (todo_entity_id or self.shopping_list_entity).strip()
@@ -985,7 +1126,10 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
                     continue
 
                 await self.async_add_to_cart(
-                    product_code=prod_code, quantity=qty, increment=True
+                    product_code=prod_code,
+                    quantity=qty,
+                    increment=True,
+                    actor_name=actor_name,
                 )
                 in_cart_codes.add(prod_code)
                 report["added"].append(
@@ -1019,6 +1163,7 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
         price: float | None = None
         selling_method = SELLING_METHOD_BY_UNIT
         in_stock: bool | None = None
+        image_url: str | None = None
 
         if code:
             try:
@@ -1035,6 +1180,7 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
                 price = prod.price
                 selling_method = prod.selling_method
                 in_stock = prod.in_stock
+                image_url = prod.image_url
         elif name and not code:
             try:
                 results = await self.client.async_search_products(name, limit=3)
@@ -1060,6 +1206,7 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
                     price = exact.price
                     selling_method = exact.selling_method
                     in_stock = exact.in_stock
+                    image_url = exact.image_url
 
         try:
             record = await self.store.async_learn_barcode(
@@ -1070,6 +1217,7 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
                 price=price,
                 selling_method=selling_method,
                 in_stock=in_stock,
+                image_url=image_url,
                 source="manual",
                 save=True,
             )
@@ -1101,6 +1249,7 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
                         barcode=entry.barcode,
                         selling_method=entry.selling_method,
                         in_stock=entry.in_stock,
+                        image_url=entry.image_url,
                         source="order_history",
                         save=False,
                     )

@@ -22,6 +22,7 @@ class FakeElement {
     this.className = "";
     this._textContent = "";
     this.value = "";
+    this.checked = false;
     this.disabled = false;
     this.focused = false;
     this.shadowRoot = null;
@@ -284,6 +285,7 @@ test("source contains zero innerHTML or dangerous dynamic sinks", () => {
 test("registers custom elements, Hebrew default card config, strategies, and status badge", () => {
   for (const tag of [
     "shufersal-scanner-card",
+    "shufersal-cart-card",
     "ll-strategy-dashboard-shufersal",
     "ll-strategy-view-shufersal",
     "ll-strategy-section-shufersal",
@@ -294,6 +296,7 @@ test("registers custom elements, Hebrew default card config, strategies, and sta
   }
 
   assert.ok(window.customCards.some((c) => c.type === "shufersal-scanner-card"));
+  assert.ok(window.customCards.some((c) => c.type === "shufersal-cart-card"));
   assert.ok(
     window.customStrategies.some(
       (s) => s.type === "shufersal" && s.strategyType === "dashboard" && s.name === "Shufersal Shopping"
@@ -312,6 +315,12 @@ test("registers custom elements, Hebrew default card config, strategies, and sta
   assert.equal(stub.type, "custom:shufersal-scanner-card");
   assert.equal(stub.title, "חיפוש והוספה לעגלת שופרסל");
   assert.ok(Array.isArray(mod.ShufersalScannerCard.getConfigForm().schema));
+
+  const cartStub = mod.ShufersalCartCard.getStubConfig();
+  assert.equal(cartStub.type, "custom:shufersal-cart-card");
+  assert.equal(cartStub.title, "העגלה בשופרסל");
+  assert.ok(Array.isArray(mod.ShufersalCartCard.getConfigForm().schema));
+
   assert.equal(mod.ShufersalStatusBadge.getStubConfig().type, "custom:shufersal-status-badge");
 });
 
@@ -400,13 +409,19 @@ test("simplified 3-section dashboard strategy uses live cart directly without to
   const scannerCfg = s1.find((c) => c.type === "custom:shufersal-scanner-card");
   assert.ok(scannerCfg);
   assert.equal(scannerCfg.title, "חיפוש והוספה לעגלת שופרסל");
+  assert.equal(scannerCfg.grid_options.rows, "auto");
   assert.ok(s1.some((c) => c.entity === "sensor.shufersal_cart_total" && c.grid_options.columns === 4));
   assert.ok(s1.some((c) => c.entity === "sensor.shufersal_cart_savings" && c.grid_options.columns === 4));
   assert.ok(s1.some((c) => c.entity === "sensor.shufersal_cart_items" && c.grid_options.columns === 4));
 
-  // Section 2: Live Shufersal Cart (todo.*_cart) + Refresh Cart
+  // Section 2: Live Shufersal Cart (custom:shufersal-cart-card) + Refresh Cart
   const s2 = view.sections[2].cards;
-  assert.ok(s2.some((c) => c.type === "todo-list" && c.entity === "todo.shufersal_cart"));
+  const cartCfg = s2.find((c) => c.type === "custom:shufersal-cart-card");
+  assert.ok(cartCfg);
+  assert.equal(cartCfg.title, "העגלה בשופרסל");
+  assert.equal(cartCfg.entity, "sensor.shufersal_cart_items");
+  assert.equal(cartCfg.grid_options.rows, "auto");
+  assert.equal(s2.some((c) => c.type === "todo-list"), false);
   assert.ok(s2.some((c) => c.type === "shortcut" && c.label === "Refresh Cart"));
 
   // Section 3: Orders & Delivery
@@ -598,17 +613,32 @@ test("Hebrew RTL live search renders product images (https only + onerror fallba
     assert.equal(wsCalls[0].service, "search_products");
     assert.deepEqual(wsCalls[0].service_data, {
       query: "חלב",
-      limit: 10,
+      limit: 20,
       entry_id: "entry_main",
     });
+
+    // Scrollable results container CSS prevents clipping/overlap with adjacent HA widgets
+    const scannerStyle = walkTree(card.shadowRoot, (n) => n.tagName === "STYLE")[0];
+    assert.ok(scannerStyle);
+    assert.match(scannerStyle.textContent, /\.results-list\{[^}]*max-height:\s*460px/);
+    assert.match(scannerStyle.textContent, /\.results-list\{[^}]*overflow-y:\s*auto/);
+    assert.match(scannerStyle.textContent, /\.results-list\{[^}]*overscroll-behavior:\s*contain/);
+    assert.match(scannerStyle.textContent, /\.results-list\{[^}]*padding-inline-end:\s*2px/);
 
     // 4 product rows rendered; previously_ordered item sorted to the TOP
     const rows = card._resultsEl.children;
     assert.equal(rows.length, 4);
 
-    // Row 0: P_FAV (previously_ordered === true, valid https:// image)
+    // Row 0: P_FAV (previously_ordered === true, valid https:// image, product links on thumb & name)
     const favRow = rows[0];
     assert.match(favRow.className, /prev-ordered/);
+    const favLinks = walkTree(favRow, (n) => n.tagName === "A");
+    assert.equal(favLinks.length, 2);
+    for (const lnk of favLinks) {
+      assert.equal(lnk.getAttribute("href"), "https://www.shufersal.co.il/online/he/p/P_FAV");
+      assert.equal(lnk.getAttribute("target"), "_blank");
+      assert.equal(lnk.getAttribute("rel"), "noopener noreferrer");
+    }
     const favBadges = walkTree(favRow, (n) => n.className.includes("prev-badge"));
     assert.equal(favBadges.length, 1);
     assert.equal(favBadges[0].textContent, "⭐ מהזמנות קודמות");
@@ -1140,4 +1170,258 @@ test("session dot is red on unavailable/off and green on on, SHUFERSAL_CART_URL 
   assert.equal(mod.inferRole("sensor.custom_ord2", {}, { attributes: { active_count: 1 } }), "active_order");
   assert.equal(mod.inferRole("sensor.custom_scan", {}, { attributes: { barcode: "7290" } }), "last_scanned_product");
   assert.equal(mod.inferRole("sensor.custom_dest", {}, { attributes: { destination: "shufersal_cart" } }), "last_scanned_product");
+});
+
+test("ShufersalCartCard renders compact RTL rows, attribution, safe https product links, thumbnails, empty state, bulk delete, qty steppers, and single-item delete", async () => {
+  const wsCalls = [];
+  const makeCartHass = (lines) =>
+    makeSampleHass(
+      {
+        "sensor.shufersal_cart_items": {
+          state: String(lines.length),
+          attributes: { lines },
+        },
+      },
+      {
+        devices: {
+          dev_shufersal_1: {
+            id: "dev_shufersal_1",
+            name: "Shufersal Home",
+            primary_config_entry: "entry_cart_main",
+          },
+        },
+        callWS: async (msg) => {
+          wsCalls.push(msg);
+          return { response: { ok: true } };
+        },
+      }
+    );
+
+  // Helper checks
+  assert.equal(mod.formatAttribution("אביב", []), "הוסיף: אביב");
+  assert.equal(mod.formatAttribution("אביב", ["טלי"]), "הוסיף: אביב · עדכן: טלי");
+  assert.equal(mod.formatAttribution("אביב", ["טלי", "דני"]), "הוסיף: אביב · עדכן: טלי, דני");
+  assert.equal(mod.formatAttribution("", ["טלי"]), "");
+  assert.equal(
+    mod.resolveProductUrl("https://www.shufersal.co.il/online/he/p/P_1", "P_1"),
+    "https://www.shufersal.co.il/online/he/p/P_1"
+  );
+  assert.equal(mod.resolveProductUrl("", "P_2"), "https://www.shufersal.co.il/online/he/p/P_2");
+  assert.equal(mod.resolveProductUrl("javascript:alert(1)", "P_3"), null);
+  assert.equal(mod.resolveProductUrl("http://evil.example/p/P_4", "P_4"), null);
+
+  const card = document.createElement("shufersal-cart-card");
+  card.setConfig({});
+  assert.deepEqual(card.getGridOptions(), { columns: 12, min_columns: 6, rows: "auto" });
+  assert.equal(card._card.getAttribute("dir"), "rtl");
+  assert.equal(card._titleEl.textContent, "העגלה בשופרסל");
+
+  const cartStyle = walkTree(card.shadowRoot, (n) => n.tagName === "STYLE")[0];
+  assert.match(cartStyle.textContent, /direction:rtl/);
+  assert.match(cartStyle.textContent, /text-align:right/);
+
+  // Empty cart state
+  card.hass = makeCartHass([]);
+  assert.equal(card._countBadge.textContent, "0");
+  assert.match(card._emptyEl.className, /\bvisible\b/);
+  assert.equal(card._emptyEl.textContent, "העגלה ריקה כרגע");
+  assert.equal(card._listEl.children.length, 0);
+  assert.equal(card._bulkDeleteBtn.className.includes("visible"), false);
+
+  // Populated cart lines covering attribution variants, product_url safety, thumbnails, BY_UNIT qty 1 & >1, BY_WEIGHT
+  const lines = [
+    {
+      code: "P_MILK",
+      name: "חלב תנובה 3%",
+      quantity: 2,
+      selling_method: "BY_UNIT",
+      line_total: 14.22,
+      product_url: "https://www.shufersal.co.il/online/he/p/P_MILK",
+      image_url: "https://m.pricez.co.il/ProductPictures/200x/milk.jpg",
+      added_by: "אביב",
+      updated_by: [],
+    },
+    {
+      code: "P_BREAD",
+      name: "לחם אחיד",
+      quantity: 1,
+      selling_method: "BY_UNIT",
+      line_total: 6.5,
+      product_url: "",
+      image_url: "http://insecure.example/bread.jpg",
+      added_by: "אביב",
+      updated_by: ["טלי"],
+    },
+    {
+      code: "P_TOMATO",
+      name: "עגבניות שרי",
+      quantity: 1.5,
+      selling_method: "BY_WEIGHT",
+      line_total: 22.35,
+      product_url: "javascript:alert(1)",
+      image_url: "",
+      added_by: "אביב",
+      updated_by: ["טלי", "עומר"],
+    },
+    {
+      code: "P_NOATTR",
+      name: "שמן זית",
+      quantity: 1,
+      selling_method: "BY_UNIT",
+      line_total: 39.9,
+      product_url: "https://www.shufersal.co.il/online/he/p/P_NOATTR",
+      image_url: null,
+    },
+  ];
+
+  const hFull = makeCartHass(lines);
+  card.hass = hFull;
+  assert.equal(card._countBadge.textContent, "4");
+  assert.equal(card._emptyEl.className.includes("visible"), false);
+  assert.equal(card._listEl.children.length, 4);
+
+  // O(1) short-circuit on unrelated state change
+  const rendersBefore = card._renderCount;
+  card.hass = {
+    ...hFull,
+    states: {
+      ...hFull.states,
+      "sensor.unrelated_temp": { state: "25.0", attributes: {} },
+    },
+  };
+  assert.equal(card._renderCount, rendersBefore);
+
+  const [milkRow, breadRow, tomatoRow, noAttrRow] = card._listEl.children;
+
+  // Row 0: Milk — safe https thumbnail + onerror fallback to mdi:shopping-outline, safe product_url link, added_by only
+  const milkImg = walkTree(milkRow, (n) => n.tagName === "IMG")[0];
+  assert.ok(milkImg);
+  assert.equal(milkImg.src, "https://m.pricez.co.il/ProductPictures/200x/milk.jpg");
+  assert.equal(milkImg.loading, "lazy");
+  assert.equal(milkImg.referrerPolicy, "no-referrer");
+  const milkFallback = walkTree(milkRow, (n) => n.className.includes("cart-thumb-fallback"))[0];
+  assert.equal(milkFallback.getAttribute("icon"), "mdi:shopping-outline");
+  assert.equal(milkFallback.style.display, "none");
+  milkImg.dispatchEvent(new Event("error"));
+  assert.equal(milkImg.style.display, "none");
+  assert.equal(milkFallback.style.display, "inline-flex");
+
+  const milkLink = walkTree(milkRow, (n) => n.tagName === "A")[0];
+  assert.ok(milkLink);
+  assert.equal(milkLink.getAttribute("href"), "https://www.shufersal.co.il/online/he/p/P_MILK");
+  assert.equal(milkLink.getAttribute("target"), "_blank");
+  assert.equal(milkLink.getAttribute("rel"), "noopener noreferrer");
+  assert.equal(
+    walkTree(milkLink, (n) => n.tagName === "HA-ICON" && n.getAttribute("icon") === "mdi:open-in-new").length,
+    1
+  );
+  const milkAttr = walkTree(milkRow, (n) => n.className.includes("cart-attr"))[0];
+  assert.equal(milkAttr.textContent, "הוסיף: אביב");
+  assert.equal(walkTree(milkRow, (n) => n.className.includes("cart-price"))[0].textContent, "14.22 ₪");
+
+  // Row 1: Bread — http image rejected (fallback icon only), empty product_url falls back to safe Shufersal URL, added_by + updated_by
+  assert.equal(walkTree(breadRow, (n) => n.tagName === "IMG").length, 0);
+  assert.equal(
+    walkTree(breadRow, (n) => n.className.includes("cart-thumb-fallback"))[0].getAttribute("icon"),
+    "mdi:shopping-outline"
+  );
+  const breadLink = walkTree(breadRow, (n) => n.tagName === "A")[0];
+  assert.equal(breadLink.getAttribute("href"), "https://www.shufersal.co.il/online/he/p/P_BREAD");
+  assert.equal(breadLink.getAttribute("rel"), "noopener noreferrer");
+  assert.equal(
+    walkTree(breadRow, (n) => n.className.includes("cart-attr"))[0].textContent,
+    "הוסיף: אביב · עדכן: טלי"
+  );
+
+  // Row 2: Tomato — javascript: product_url rejected (no <a>), BY_WEIGHT has read-only qty (no +/- buttons), multiple updaters joined with ', '
+  assert.equal(walkTree(tomatoRow, (n) => n.tagName === "A").length, 0);
+  assert.equal(walkTree(tomatoRow, (n) => n.className.includes("cart-qty-btn")).length, 0);
+  assert.equal(walkTree(tomatoRow, (n) => n.className.includes("cart-qty-readonly"))[0].textContent, "1.5");
+  assert.equal(
+    walkTree(tomatoRow, (n) => n.className.includes("cart-attr"))[0].textContent,
+    "הוסיף: אביב · עדכן: טלי, עומר"
+  );
+
+  // Row 3: No attribution line when added_by missing
+  assert.equal(walkTree(noAttrRow, (n) => n.className.includes("cart-attr")).length, 0);
+
+  // Quantity '+' button on Milk (qty 2 -> 3) calls add_to_cart with increment: false
+  wsCalls.length = 0;
+  const milkInc = walkTree(milkRow, (n) => n.className.includes("cart-qty-inc"))[0];
+  milkInc.dispatchEvent(new Event("click"));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(wsCalls.length, 1);
+  assert.equal(wsCalls[0].service, "add_to_cart");
+  assert.deepEqual(wsCalls[0].service_data, {
+    product_code: "P_MILK",
+    quantity: 3,
+    increment: false,
+    entry_id: "entry_cart_main",
+  });
+
+  // Quantity '-' button on Milk (qty 2 -> 1) calls add_to_cart with increment: false
+  wsCalls.length = 0;
+  const milkDec = walkTree(milkRow, (n) => n.className.includes("cart-qty-dec"))[0];
+  milkDec.dispatchEvent(new Event("click"));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(wsCalls.length, 1);
+  assert.equal(wsCalls[0].service, "add_to_cart");
+  assert.deepEqual(wsCalls[0].service_data, {
+    product_code: "P_MILK",
+    quantity: 1,
+    increment: false,
+    entry_id: "entry_cart_main",
+  });
+
+  // Quantity '-' button on Bread (qty 1) calls remove_from_cart
+  wsCalls.length = 0;
+  const breadDec = walkTree(breadRow, (n) => n.className.includes("cart-qty-dec"))[0];
+  breadDec.dispatchEvent(new Event("click"));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(wsCalls.length, 1);
+  assert.equal(wsCalls[0].service, "remove_from_cart");
+  assert.deepEqual(wsCalls[0].service_data, {
+    product_codes: ["P_BREAD"],
+    entry_id: "entry_cart_main",
+  });
+
+  // Single-item delete button ('✕') calls remove_from_cart
+  wsCalls.length = 0;
+  const tomatoDel = walkTree(tomatoRow, (n) => n.className.includes("cart-del-btn"))[0];
+  assert.equal(tomatoDel.textContent, "✕");
+  tomatoDel.dispatchEvent(new Event("click"));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(wsCalls.length, 1);
+  assert.equal(wsCalls[0].service, "remove_from_cart");
+  assert.deepEqual(wsCalls[0].service_data, {
+    product_codes: ["P_TOMATO"],
+    entry_id: "entry_cart_main",
+  });
+
+  // Checkbox multi-select + "מחק מסומנים (2)" calls remove_from_cart and clears selection
+  wsCalls.length = 0;
+  const milkCb = walkTree(milkRow, (n) => n.className.includes("cart-check"))[0];
+  const breadCb = walkTree(breadRow, (n) => n.className.includes("cart-check"))[0];
+
+  milkCb.checked = true;
+  milkCb.dispatchEvent(new Event("change"));
+  assert.match(card._bulkDeleteBtn.className, /\bvisible\b/);
+  assert.equal(card._bulkDeleteBtn.textContent, "מחק מסומנים (1)");
+
+  breadCb.checked = true;
+  breadCb.dispatchEvent(new Event("change"));
+  assert.equal(card._bulkDeleteBtn.textContent, "מחק מסומנים (2)");
+
+  card._bulkDeleteBtn.dispatchEvent(new Event("click"));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(wsCalls.length, 1);
+  assert.equal(wsCalls[0].service, "remove_from_cart");
+  assert.deepEqual(wsCalls[0].service_data, {
+    product_codes: ["P_MILK", "P_BREAD"],
+    entry_id: "entry_cart_main",
+  });
+  assert.equal(card._selectedCodes.size, 0);
+  assert.equal(card._bulkDeleteBtn.className.includes("visible"), false);
+  assert.equal(milkCb.checked, false);
+  assert.equal(breadCb.checked, false);
 });

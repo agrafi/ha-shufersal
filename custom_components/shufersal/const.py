@@ -5,7 +5,7 @@ from __future__ import annotations
 from homeassistant.const import Platform
 
 DOMAIN = "shufersal"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 FRONTEND_URL_BASE = "/shufersal"
 FRONTEND_MODULE = "shufersal-dashboard.js"
@@ -59,6 +59,7 @@ DEFAULT_OPENFOODFACTS_FALLBACK = True
 SERVICE_SCAN_BARCODE = "scan_barcode"
 SERVICE_SEARCH_PRODUCTS = "search_products"
 SERVICE_ADD_TO_CART = "add_to_cart"
+SERVICE_REMOVE_FROM_CART = "remove_from_cart"
 SERVICE_SYNC_SHOPPING_LIST = "sync_shopping_list"
 SERVICE_LEARN_BARCODE = "learn_barcode"
 SERVICE_IMPORT_ORDER_HISTORY = "import_order_history"
@@ -71,6 +72,7 @@ ATTR_TARGET = "target"
 ATTR_QUERY = "query"
 ATTR_LIMIT = "limit"
 ATTR_PRODUCT_CODE = "product_code"
+ATTR_PRODUCT_CODES = "product_codes"
 ATTR_PRODUCT_NAME = "product_name"
 ATTR_INCREMENT = "increment"
 ATTR_TODO_ENTITY_ID = "todo_entity_id"
@@ -87,9 +89,11 @@ STORE_KEY_PREFIX = f"{DOMAIN}_catalog"
 # Bounds
 MIN_QUANTITY = 1
 MAX_QUANTITY = 99
+MIN_REMOVE_CODES = 1
+MAX_REMOVE_CODES = 50
 MIN_SEARCH_LIMIT = 1
-MAX_SEARCH_LIMIT = 25
-DEFAULT_SEARCH_LIMIT = 8
+MAX_SEARCH_LIMIT = 30
+DEFAULT_SEARCH_LIMIT = 20
 MIN_IMPORT_ORDERS = 1
 MAX_IMPORT_ORDERS = 20
 DEFAULT_IMPORT_ORDERS = 10

@@ -45,6 +45,7 @@ def _install_ha_stubs() -> None:
         vol.All = lambda *args: args
         vol.Coerce = lambda t: t
         vol.Range = lambda **kw: kw
+        vol.Length = lambda **kw: kw
         vol.In = lambda vals: vals
         sys.modules["voluptuous"] = vol
 
@@ -92,9 +93,15 @@ def _install_ha_stubs() -> None:
         pass
 
     class ServiceCall:
-        def __init__(self, data: dict[str, Any], return_response: bool = False) -> None:
+        def __init__(
+            self,
+            data: dict[str, Any],
+            return_response: bool = False,
+            context: Any = None,
+        ) -> None:
             self.data = data
             self.return_response = return_response
+            self.context = context
 
     ha_core.HomeAssistant = HomeAssistant
     ha_core.ServiceCall = ServiceCall
@@ -171,6 +178,7 @@ def _install_ha_stubs() -> None:
     ha_cv.string = str
     ha_cv.boolean = bool
     ha_cv.entity_id = str
+    ha_cv.ensure_list = lambda v: [] if v is None else (list(v) if isinstance(v, (list, tuple)) else [v])
     sys.modules["homeassistant.helpers.config_validation"] = ha_cv
 
     ha_aio = types.ModuleType("homeassistant.helpers.aiohttp_client")
@@ -527,10 +535,19 @@ class _FakeServices:
         return None
 
 
+class _FakeAuth:
+    def __init__(self) -> None:
+        self.users: dict[str, Any] = {}
+
+    async def async_get_user(self, user_id: str) -> Any:
+        return self.users.get(user_id)
+
+
 class _FakeHass:
     def __init__(self) -> None:
         self.bus = _FakeBus()
         self.services = _FakeServices()
+        self.auth = _FakeAuth()
         self.data: dict[str, Any] = {}
 
 
@@ -636,11 +653,17 @@ class _FakeShufersalServer:
         for idx, item in enumerate(self.cart):
             total = item["qty"] * item["unit_price"]
             method_cls = item["method"].lower()
+            img_tag = (
+                f'<img class="pic" src="{item["image_url"]}" alt="{item["name"]}" />'
+                if item.get("image_url")
+                else ""
+            )
             articles.append(
                 f'<article class="miglog-prod miglog-sellingmethod-{method_cls}" '
                 f'data-product-code="{item["code"]}" data-entry-number="{idx}" '
                 f'data-entry-qty="{item["qty"]:.1f}" '
                 f'data-miglog-sellingmethod="{item["method"]}">'
+                f"{img_tag}"
                 f'<div class="miglog-prod-name"><a href="#">{item["name"]}</a></div>'
                 f'<span class="miglog-prod-totalPrize">{total:.2f}</span>'
                 f"</article>"
@@ -1069,24 +1092,42 @@ class TestSecurityAndParsers(unittest.TestCase):
         html_cart = """
         <article class="miglog-prod miglog-sellingmethod-by_unit"
                  data-product-code="P_66318" data-entry-number="3" data-entry-qty="2.0">
+          <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+               data-src="/medias/p66318.jpg?w=120&amp;h=120" />
           <div class="miglog-prod-name"><a href="/p">חלב &amp; שמנת 3%</a></div>
           <span class="miglog-prod-totalPrize">14.40</span>
         </article>
         <article class="miglog-prod" data-miglog-sellingmethod="BY_WEIGHT"
                  data-product-code="P_22229" data-entry-number="4" data-entry-qty="1.5">
+          <img src="https://res.cloudinary.com/shufersal/p22229.png" />
           <div class="miglog-prod-name"><a href="/p2">עגבניות שרי</a></div>
           <span class="miglog-prod-totalPrize">29.85</span>
         </article>
+        <article class="miglog-prod" data-miglog-sellingmethod="BY_UNIT"
+                 data-product-code="P_11110" data-entry-number="5" data-entry-qty="1.0">
+          <img src="javascript:alert(1)" />
+          <div class="miglog-prod-name"><a href="/p3">ביצים</a></div>
+          <span class="miglog-prod-totalPrize">14.50</span>
+        </article>
         """
         lines = parse_cart_lines(html_cart)
-        self.assertEqual(len(lines), 2)
+        self.assertEqual(len(lines), 3)
         self.assertEqual(lines[0].product_code, "P_66318")
         self.assertEqual(lines[0].entry_number, 3)
         self.assertEqual(lines[0].quantity, 2)
         self.assertEqual(lines[0].name, "חלב & שמנת 3%")
         self.assertEqual(lines[0].selling_method, "BY_UNIT")
         self.assertEqual(lines[0].line_total, 14.40)
+        self.assertEqual(
+            lines[0].image_url,
+            "https://www.shufersal.co.il/medias/p66318.jpg?w=120&h=120",
+        )
         self.assertEqual(lines[1].selling_method, "BY_WEIGHT")
+        self.assertEqual(
+            lines[1].image_url,
+            "https://res.cloudinary.com/shufersal/p22229.png",
+        )
+        self.assertIsNone(lines[2].image_url)
 
         summary = parse_cart_summary(
             '<div class="miglog-cart-summary-totalprice">1,234.50</div>'
@@ -1899,6 +1940,7 @@ class TestCoordinatorAndEntities(unittest.IsolatedAsyncioTestCase):
             ("shufersal", "scan_barcode"): SupportsResponse.OPTIONAL,
             ("shufersal", "search_products"): SupportsResponse.ONLY,
             ("shufersal", "add_to_cart"): SupportsResponse.OPTIONAL,
+            ("shufersal", "remove_from_cart"): SupportsResponse.OPTIONAL,
             ("shufersal", "sync_shopping_list"): SupportsResponse.OPTIONAL,
             ("shufersal", "learn_barcode"): SupportsResponse.OPTIONAL,
             ("shufersal", "import_order_history"): SupportsResponse.OPTIONAL,
@@ -1907,31 +1949,59 @@ class TestCoordinatorAndEntities(unittest.IsolatedAsyncioTestCase):
             self.assertIn(key, registered)
             self.assertEqual(registered[key]["supports_response"], expected_resp)
 
+        # Register two fake HA users to test actor_name resolution from call.context.user_id
+        self.hass.auth.users["user_alice"] = types.SimpleNamespace(name="Alice")
+        self.hass.auth.users["user_bob"] = types.SimpleNamespace(name="Bob")
+
         # Call search_products service (with explicit entry_id)
         search_out = await registered[("shufersal", "search_products")]["handler"](
             ServiceCall(
-                {"query": "חלב", "limit": 5, "entry_id": self.entry.entry_id},
+                {"query": "חלב", "limit": 20, "entry_id": self.entry.entry_id},
                 return_response=True,
             )
         )
         self.assertEqual(search_out["query"], "חלב")
         self.assertEqual(search_out["results"][0]["code"], "P_66318")
 
-        # Call scan_barcode service
+        # Call scan_barcode service as Alice
         scan_out = await registered[("shufersal", "scan_barcode")]["handler"](
-            ServiceCall({"barcode": "7290000011110", "quantity": 1}, return_response=True)
+            ServiceCall(
+                {"barcode": "7290000011110", "quantity": 1},
+                return_response=True,
+                context=types.SimpleNamespace(user_id="user_alice"),
+            )
         )
         self.assertEqual(scan_out["status"], "added_to_cart")
+        self.assertEqual(
+            self.store.get_cart_attribution("P_11110"),
+            {"added_by": "Alice", "updated_by": []},
+        )
 
-        # Call add_to_cart service
+        # Call add_to_cart service with increment=False as Bob -> preserves added_by, appends Bob to updated_by
         add_out = await registered[("shufersal", "add_to_cart")]["handler"](
             ServiceCall(
                 {"product_code": "P_11110", "quantity": 2, "increment": False},
                 return_response=True,
+                context=types.SimpleNamespace(user_id="user_bob"),
             )
         )
         self.assertTrue(add_out["ok"])
         self.assertEqual(add_out["quantity"], 2)
+        self.assertEqual(
+            self.store.get_cart_attribution("P_11110"),
+            {"added_by": "Alice", "updated_by": ["Bob"]},
+        )
+
+        # Call remove_from_cart service to remove P_11110
+        rm_out = await registered[("shufersal", "remove_from_cart")]["handler"](
+            ServiceCall(
+                {"product_codes": ["P_11110"]},
+                return_response=True,
+                context=types.SimpleNamespace(user_id="user_bob"),
+            )
+        )
+        self.assertEqual(rm_out, {"removed": ["P_11110"], "failed": []})
+        self.assertIsNone(self.store.get_cart_attribution("P_11110"))
 
         # Call learn_barcode service (both with and without return_response)
         learn_none = await registered[("shufersal", "learn_barcode")]["handler"](
@@ -1961,6 +2031,7 @@ class TestCoordinatorAndEntities(unittest.IsolatedAsyncioTestCase):
             for svc_name, payload in (
                 ("search_products", {"query": "חלב"}),
                 ("add_to_cart", {"product_code": "P_66318", "quantity": 1}),
+                ("remove_from_cart", {"product_codes": ["P_66318"]}),
                 ("sync_shopping_list", {}),
                 ("import_order_history", {"max_orders": 2}),
             ):
@@ -2270,6 +2341,210 @@ class TestCoordinatorAndEntities(unittest.IsolatedAsyncioTestCase):
             bad_opt["errors"][CONF_SHOPPING_LIST_ENTITY], "invalid_shopping_list"
         )
 
+    async def test_cart_attribution_lifecycle_and_persistence(self) -> None:
+        # 1. Store-level unit checks: whitespace cleanup, empty ignored, added_by preserved, no duplicate updated_by
+        self.assertFalse(self.store.record_cart_actor("P_11110", "   ", is_new_line=True))
+        self.assertIsNone(self.store.get_cart_attribution("P_11110"))
+
+        self.assertTrue(self.store.record_cart_actor("P_11110", "  Alice  ", is_new_line=True))
+        self.assertEqual(
+            self.store.get_cart_attribution("P_11110"),
+            {"added_by": "Alice", "updated_by": []},
+        )
+        # Same actor updating does not add to updated_by
+        self.assertFalse(self.store.record_cart_actor("P_11110", "Alice", is_new_line=False))
+        # Second actor added to updated_by; original added_by NEVER overwritten
+        self.assertTrue(self.store.record_cart_actor("P_11110", "Bob", is_new_line=False))
+        self.assertFalse(self.store.record_cart_actor("P_11110", "Bob", is_new_line=False))
+        # Even if is_new_line=True while entry already has added_by, added_by is preserved
+        self.assertTrue(self.store.record_cart_actor("P_11110", "Charlie", is_new_line=True))
+        self.assertEqual(
+            self.store.get_cart_attribution("P_11110"),
+            {"added_by": "Alice", "updated_by": ["Bob", "Charlie"]},
+        )
+
+        # Persists cleanly through async_save / async_load
+        await self.store.async_save()
+        reloaded = ShufersalCatalogStore(self.hass, self.entry.entry_id)
+        reloaded._store._data = self.store._store._data
+        await reloaded.async_load()
+        self.assertEqual(
+            reloaded.get_cart_attribution("P_11110"),
+            {"added_by": "Alice", "updated_by": ["Bob", "Charlie"]},
+        )
+
+        # Pruned when code is no longer in live cart
+        self.assertTrue(self.store.prune_cart_attribution({"P_66318"}))
+        self.assertIsNone(self.store.get_cart_attribution("P_11110"))
+        self.assertFalse(self.store.prune_cart_attribution({"P_66318"}))
+
+    async def test_add_to_cart_increment_false_and_remove_from_cart_multiple(self) -> None:
+        # Add P_11110 as Alice (new line)
+        res1 = await self.coordinator.async_add_to_cart(
+            product_code="P_11110", quantity=1, increment=True, actor_name="Alice"
+        )
+        self.assertEqual(res1["quantity"], 1)
+        self.assertEqual(
+            self.store.get_cart_attribution("P_11110"),
+            {"added_by": "Alice", "updated_by": []},
+        )
+
+        # Bob updates exact quantity via increment=False -> sets qty=4 via async_set_quantity and records updated_by
+        self.fake.request_log.clear()
+        res2 = await self.coordinator.async_add_to_cart(
+            product_code="P_11110", quantity=4, increment=False, actor_name="Bob"
+        )
+        self.assertEqual(res2["quantity"], 4)
+        self.assertTrue(
+            any(r["path"] == "/online/he/cart/update" for r in self.fake.request_log)
+        )
+        self.assertEqual(
+            self.store.get_cart_attribution("P_11110"),
+            {"added_by": "Alice", "updated_by": ["Bob"]},
+        )
+
+        # Bob updates again -> no duplicate in updated_by
+        res3 = await self.coordinator.async_add_to_cart(
+            product_code="P_11110", quantity=3, increment=False, actor_name="Bob"
+        )
+        self.assertEqual(res3["quantity"], 3)
+        self.assertEqual(
+            self.store.get_cart_attribution("P_11110"),
+            {"added_by": "Alice", "updated_by": ["Bob"]},
+        )
+
+        # Also attribute P_66318 (already in cart) when Alice updates it
+        await self.coordinator.async_add_to_cart(
+            product_code="P_66318", quantity=2, increment=False, actor_name="Alice"
+        )
+        self.assertEqual(
+            self.store.get_cart_attribution("P_66318"),
+            {"added_by": "Alice", "updated_by": []},
+        )
+
+        # Remove BOTH P_66318 and P_11110 sequentially via async_remove_from_cart
+        # (P_66318 is entry 0, removing it shifts P_11110 to entry 0 -> fresh entryNumber fetch!)
+        self.fake.request_log.clear()
+        rm = await self.coordinator.async_remove_from_cart(
+            ["P_66318", "P_11110"], actor_name="Bob"
+        )
+        self.assertEqual(rm, {"removed": ["P_66318", "P_11110"], "failed": []})
+        self.assertEqual(self.coordinator.data.cart_lines, [])
+        self.assertIsNone(self.store.get_cart_attribution("P_66318"))
+        self.assertIsNone(self.store.get_cart_attribution("P_11110"))
+        # Both update calls used entryNumber=0 because fresh cart/load ran before each removal
+        update_reqs = [
+            r for r in self.fake.request_log if r["path"] == "/online/he/cart/update"
+        ]
+        self.assertEqual(len(update_reqs), 2)
+        self.assertEqual(
+            [dict(r["ordered_params"])["entryNumber"] for r in update_reqs],
+            ["0", "0"],
+        )
+
+    async def test_cart_items_sensor_attributes_urls_images_and_attribution(self) -> None:
+        # Give P_66318 a live image in cart HTML and P_11110 only a cached store image
+        self.fake.cart[0]["image_url"] = "/medias/cart_milk.jpg"
+        self.fake.catalog["P_11110"]["images"] = [
+            {"format": "product", "url": "https://res.cloudinary.com/shufersal/eggs.jpg"}
+        ]
+        # Learn P_11110 via scan so store caches its image_url
+        await self.coordinator.async_scan_barcode(
+            "7290000011110", quantity=1, actor_name="Alice"
+        )
+        await self.coordinator.async_add_to_cart(
+            product_code="P_11110", quantity=3, increment=False, actor_name="Bob"
+        )
+        # Ensure store.lookup_product_code persists image_url
+        cached_eggs = self.store.lookup_product_code("P_11110")
+        self.assertIsNotNone(cached_eggs)
+        assert cached_eggs is not None
+        self.assertEqual(
+            cached_eggs.get("image_url"),
+            "https://res.cloudinary.com/shufersal/eggs.jpg",
+        )
+
+        cart_items_desc = next(d for d in SENSORS if d.key == "cart_items")
+        cart_items_sensor = ShufersalSensorEntity(
+            self.coordinator, self.entry, cart_items_desc
+        )
+        attrs = cart_items_sensor.extra_state_attributes
+        assert attrs is not None
+        by_code = {line["code"]: line for line in attrs["lines"]}
+
+        milk = by_code["P_66318"]
+        self.assertEqual(milk["name"], "חלב תנובה 3% 1 ליטר")
+        self.assertEqual(milk["quantity"], 1)
+        self.assertEqual(milk["selling_method"], "BY_UNIT")
+        self.assertEqual(milk["line_total"], 7.20)
+        self.assertEqual(
+            milk["product_url"], "https://www.shufersal.co.il/online/he/p/P_66318"
+        )
+        self.assertEqual(
+            milk["image_url"], "https://www.shufersal.co.il/medias/cart_milk.jpg"
+        )
+        self.assertIsNone(milk["added_by"])
+        self.assertEqual(milk["updated_by"], [])
+
+        eggs = by_code["P_11110"]
+        self.assertEqual(eggs["quantity"], 3)
+        self.assertEqual(eggs["selling_method"], "BY_UNIT")
+        self.assertAlmostEqual(eggs["line_total"], 43.50, places=2)
+        self.assertEqual(
+            eggs["product_url"], "https://www.shufersal.co.il/online/he/p/P_11110"
+        )
+        self.assertEqual(
+            eggs["image_url"], "https://res.cloudinary.com/shufersal/eggs.jpg"
+        )
+        self.assertEqual(eggs["added_by"], "Alice")
+        self.assertEqual(eggs["updated_by"], ["Bob"])
+
+    async def test_search_products_limit_20_to_30_and_candidate_pool_40(self) -> None:
+        # Build 38 matching products where item #35 was previously ordered
+        self.fake.catalog = {
+            f"P_{70000 + i}": {
+                "code": f"P_{70000 + i}",
+                "sku": str(70000 + i),
+                "name": f"גבינה מוצר {i}",
+                "brandName": "תנובה",
+                "unitDescription": "250 גרם",
+                "sellingMethod": {"code": "BY_UNIT"},
+                "stock": {"stockLevelStatus": {"code": "inStock"}},
+                "price": {"value": 10.0 + i * 0.1, "formattedValue": f"₪{10.0 + i * 0.1:.2f}"},
+                "images": [{"format": "product", "url": f"/medias/p{70000 + i}.jpg"}],
+            }
+            for i in range(38)
+        }
+        await self.store.async_learn_product(
+            "P_70035", "גבינה מוצר 35", source="order_history"
+        )
+
+        # Default limit=20 fetches 40 candidates -> P_70035 (at rank 35) surfaces first!
+        self.fake.request_log.clear()
+        res20 = await self.coordinator.async_search_products("גבינה", limit=20)
+        self.assertEqual(len(res20["results"]), 20)
+        self.assertEqual(res20["results"][0]["code"], "P_70035")
+        self.assertTrue(res20["results"][0]["previously_ordered"])
+        self.assertFalse(res20["results"][1]["previously_ordered"])
+        # Verify candidate fetch limit was 40
+        search_req = next(
+            r for r in self.fake.request_log if r["path"] == "/online/he/search/results"
+        )
+        self.assertEqual(dict(search_req["ordered_params"])["limit"], "40")
+
+        # Limit=30 returns 30 products, still promoting P_70035 first (and search did NOT pollute previously_ordered)
+        res30 = await self.coordinator.async_search_products("גבינה", limit=30)
+        self.assertEqual(len(res30["results"]), 30)
+        self.assertEqual(res30["results"][0]["code"], "P_70035")
+        self.assertTrue(res30["results"][0]["previously_ordered"])
+        self.assertTrue(all(not r["previously_ordered"] for r in res30["results"][1:]))
+        # Cached image from search is available for cart enrichment without marking as learned
+        self.assertEqual(
+            self.store.get_product_image("P_70000"),
+            "https://www.shufersal.co.il/medias/p70000.jpg",
+        )
+        self.assertFalse(self.store.is_known_product("P_70000"))
+
 
 # ---------------------------------------------------------------------------
 # 5. Static Validation of Manifest, Translations, Services & Blueprints
@@ -2280,8 +2555,8 @@ class TestMetadataAndBlueprints(unittest.TestCase):
     def test_manifest_and_hacs_json(self) -> None:
         manifest = json.loads((INTEGRATION_DIR / "manifest.json").read_text("utf-8"))
         self.assertEqual(manifest["domain"], "shufersal")
-        self.assertEqual(manifest["version"], "1.1.0")
-        self.assertEqual(VERSION, "1.1.0")
+        self.assertEqual(manifest["version"], "1.2.0")
+        self.assertEqual(VERSION, "1.2.0")
         self.assertEqual(manifest["requirements"], [])
         self.assertTrue(manifest["config_flow"])
         # Hassfest key ordering: domain, name, then alphabetical
@@ -2323,11 +2598,15 @@ class TestMetadataAndBlueprints(unittest.TestCase):
                 "scan_barcode",
                 "search_products",
                 "add_to_cart",
+                "remove_from_cart",
                 "sync_shopping_list",
                 "learn_barcode",
                 "import_order_history",
             },
         )
+        limit_field = services["search_products"]["fields"]["limit"]
+        self.assertEqual(limit_field["default"], 20)
+        self.assertEqual(limit_field["selector"]["number"]["max"], 30)
 
         class _BlueprintLoader(yaml.SafeLoader):
             pass

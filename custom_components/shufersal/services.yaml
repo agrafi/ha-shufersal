@@ -56,14 +56,14 @@ search_products:
         text:
     limit:
       name: Result limit
-      description: Maximum number of products to return (1–25).
+      description: Maximum number of products to return (1–30).
       required: false
-      default: 8
-      example: 8
+      default: 20
+      example: 20
       selector:
         number:
           min: 1
-          max: 25
+          max: 30
           mode: box
     entry_id:
       name: Config entry ID
@@ -107,6 +107,25 @@ add_to_cart:
       default: true
       selector:
         boolean:
+    entry_id:
+      name: Config entry ID
+      description: Optional config entry ID when multiple Shufersal accounts are configured.
+      required: false
+      selector:
+        text:
+
+remove_from_cart:
+  name: Remove from cart
+  description: Remove one or more products from the Shufersal Online cart sequentially.
+  fields:
+    product_codes:
+      name: Product codes
+      description: List of Shufersal product codes to remove (1–50 items, for example P_66318).
+      required: true
+      example:
+        - "P_66318"
+      selector:
+        object:
     entry_id:
       name: Config entry ID
       description: Optional config entry ID when multiple Shufersal accounts are configured.

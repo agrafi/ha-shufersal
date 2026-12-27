@@ -71,6 +71,9 @@ _SELLING_METHOD_ATTR_RE = re.compile(
 )
 _SELLING_METHOD_CLASS_RE = re.compile(r"miglog-sellingmethod-(by_[a-z]+)", re.I)
 _LINE_TOTAL_RE = re.compile(r"miglog-prod-totalPrize[^>]*>\s*([\d.,]+)", re.I)
+_IMG_TAG_RE = re.compile(r"<img\b([^>]*)>", re.I | re.S)
+_IMG_DATA_SRC_RE = re.compile(r'(?:^|\s)data-src\s*=\s*["\']([^"\']+)["\']', re.I)
+_IMG_SRC_RE = re.compile(r'(?:^|\s)src\s*=\s*["\']([^"\']+)["\']', re.I)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 _SUMMARY_TOTAL_RE = re.compile(
@@ -153,6 +156,7 @@ class CartLine:
     raw_quantity: float
     selling_method: str
     line_total: float | None
+    image_url: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a serializable summary dictionary."""
@@ -164,7 +168,11 @@ class CartLine:
             "quantity": self.quantity,
             "selling_method": self.selling_method,
             "line_total": self.line_total,
+            "image_url": self.image_url,
         }
+
+
+ShufersalCartLine = CartLine
 
 
 @dataclass(slots=True)
@@ -198,6 +206,7 @@ class OrderEntry:
     quantity: float
     selling_method: str
     in_stock: bool
+    image_url: str | None = None
 
 
 @dataclass(slots=True)
@@ -376,6 +385,19 @@ def parse_cart_lines(html_text: str) -> list[CartLine]:
         total_m = _LINE_TOTAL_RE.search(inner)
         line_total = _parse_number(total_m.group(1)) if total_m else None
 
+        image_url: str | None = None
+        for img_m in _IMG_TAG_RE.finditer(inner):
+            img_attrs = img_m.group(1)
+            for attr_re in (_IMG_DATA_SRC_RE, _IMG_SRC_RE):
+                src_m = attr_re.search(img_attrs)
+                if src_m:
+                    candidate = _sanitize_image_url(src_m.group(1))
+                    if candidate:
+                        image_url = candidate
+                        break
+            if image_url:
+                break
+
         lines.append(
             CartLine(
                 entry_number=entry_number,
@@ -386,6 +408,7 @@ def parse_cart_lines(html_text: str) -> list[CartLine]:
                 raw_quantity=raw_qty,
                 selling_method=selling_method,
                 line_total=line_total,
+                image_url=image_url,
             )
         )
     return lines
@@ -878,13 +901,13 @@ class ShufersalApiClient:
         return True
 
     async def async_search_products(
-        self, query: str, limit: int = 8
+        self, query: str, limit: int = 20
     ) -> list[ShufersalProduct]:
         """Search the Shufersal catalog. Strips `:` from user queries first."""
         clean_query = " ".join((query or "").replace(":", " ").split())
         if not clean_query:
             return []
-        clamped_limit = max(1, min(25, int(limit)))
+        clamped_limit = max(1, min(40, int(limit)))
         encoded_q = quote(f"{clean_query}:relevance", safe="")
         url = self._endpoint(f"/search/results?q={encoded_q}&limit={clamped_limit}")
         status, _final_url, body = await self._request(
@@ -1202,6 +1225,7 @@ class ShufersalApiClient:
                     quantity=qty,
                     selling_method=selling_method,
                     in_stock=in_stock,
+                    image_url=_extract_image_url(prod),
                 )
             )
         return entries
@@ -1382,7 +1406,7 @@ class ShufersalApiClient:
         try:
             async with self._session.get(
                 url,
-                headers={"User-Agent": "ha-shufersal/1.1.0 (+https://github.com/agrafi/ha-shufersal)"},
+                headers={"User-Agent": "ha-shufersal/1.2.0 (+https://github.com/agrafi/ha-shufersal)"},
                 allow_redirects=False,
                 timeout=_OFF_TIMEOUT,
             ) as resp:
