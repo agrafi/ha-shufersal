@@ -454,6 +454,7 @@ from custom_components.shufersal.const import (  # noqa: E402
     SCAN_MODE_BOTH,
     SCAN_MODE_DIRECT_TO_CART,
     SCAN_MODE_SHOPPING_LIST,
+    VERSION,
 )
 from custom_components.shufersal.coordinator import ShufersalCoordinator  # noqa: E402
 from custom_components.shufersal.diagnostics import async_get_config_entry_diagnostics  # noqa: E402
@@ -735,6 +736,12 @@ class _FakeShufersalServer:
                     or (term.startswith("729") and term.endswith(prod["sku"]))
                 ):
                     matches.append(prod)
+            raw_limit = request.query.get("limit")
+            if raw_limit:
+                try:
+                    matches = matches[: max(1, int(raw_limit))]
+                except ValueError:
+                    pass
             return web.json_response({"results": matches})
 
         async def handle_cart_load(request: web.Request) -> web.Response:
@@ -1120,6 +1127,117 @@ class TestSecurityAndParsers(unittest.TestCase):
         self.assertEqual(prods[0].barcode, "7290000066318")
         self.assertEqual(prods[0].name, 'חלב "תנובה" 3%')
         self.assertTrue(prods[0].in_stock)
+        self.assertIsNone(prods[0].image_url)
+        self.assertFalse(prods[0].previously_ordered)
+        as_dict = prods[0].to_dict()
+        self.assertIn("image_url", as_dict)
+        self.assertIn("previously_ordered", as_dict)
+        self.assertIsNone(as_dict["image_url"])
+        self.assertFalse(as_dict["previously_ordered"])
+
+    def test_parse_search_results_image_url_extraction_and_sanitization(self) -> None:
+        prods = parse_search_results(
+            {
+                "results": [
+                    {
+                        "code": "P_1",
+                        "name": "Format priority + relative media URL",
+                        "images": [
+                            {"format": "zoom", "url": "https://cdn.example.com/z.jpg"},
+                            {
+                                "format": "product",
+                                "imageType": "GALLERY",
+                                "url": "/medias/gallery.jpg",
+                            },
+                            {
+                                "format": "product",
+                                "imageType": "PRIMARY",
+                                "url": "/medias/sys_master/p1.jpg?w=200&amp;h=200",
+                            },
+                        ],
+                    },
+                    {
+                        "code": "P_2",
+                        "name": "Skips unsafe preferred entry and falls back to valid thumbnail",
+                        "images": [
+                            {"format": "product", "url": "javascript:alert(1)"},
+                            {"format": "thumbnail", "url": "https://res.cloudinary.com/shufersal/p2.png"},
+                        ],
+                    },
+                    {
+                        "code": "P_3",
+                        "name": "First valid unformatted entry",
+                        "images": [
+                            {"url": "http://www.shufersal.co.il/insecure.jpg"},
+                            {"url": "/medias/custom.webp"},
+                        ],
+                    },
+                    {
+                        "code": "P_4",
+                        "name": "Fallback imageUrl",
+                        "imageUrl": "/medias/fallback_4.jpg",
+                    },
+                    {
+                        "code": "P_5",
+                        "name": "Fallback thumbnailUrl",
+                        "thumbnailUrl": "HTTPS://cdn.example.com/thumb_5.jpg",
+                    },
+                    {
+                        "code": "P_6",
+                        "name": "Fallback image dict",
+                        "image": {"url": "https://cdn.example.com/img_6.jpg"},
+                    },
+                    {
+                        "code": "P_7",
+                        "name": "All unsafe URLs rejected",
+                        "images": [
+                            {"format": "product", "url": "javascript:alert(1)"},
+                            {"format": "thumbnail", "url": "data:image/svg+xml,<svg/>"},
+                            {"format": "small", "url": "http://www.shufersal.co.il/a.jpg"},
+                            {"format": "medium", "url": "//evil.example.com/a.jpg"},
+                            {"format": "zoom", "url": "/\\evil.example.com/a.jpg"},
+                            {"url": "https://user:pass@cdn.example.com/a.jpg"},
+                            {"url": "https://cdn.example.com/a.jpg\r\nX-Inject: 1"},
+                            {"url": "https://cdn.example.com/a.jpg\x00"},
+                            {"url": "https://cdn.example.com/a&#10;b.jpg"},
+                        ],
+                        "imageUrl": "http://insecure.example.com/p7.jpg",
+                        "thumbnailUrl": "data:text/html,boom",
+                        "image": "javascript:void(0)",
+                    },
+                ]
+            }
+        )
+        by_code = {p.code: p for p in prods}
+        self.assertEqual(
+            by_code["P_1"].image_url,
+            "https://www.shufersal.co.il/medias/sys_master/p1.jpg?w=200&h=200",
+        )
+        self.assertEqual(
+            by_code["P_2"].image_url,
+            "https://res.cloudinary.com/shufersal/p2.png",
+        )
+        self.assertEqual(
+            by_code["P_3"].image_url,
+            "https://www.shufersal.co.il/medias/custom.webp",
+        )
+        self.assertEqual(
+            by_code["P_4"].image_url,
+            "https://www.shufersal.co.il/medias/fallback_4.jpg",
+        )
+        self.assertEqual(
+            by_code["P_5"].image_url,
+            "https://cdn.example.com/thumb_5.jpg",
+        )
+        self.assertEqual(
+            by_code["P_6"].image_url,
+            "https://cdn.example.com/img_6.jpg",
+        )
+        self.assertIsNone(by_code["P_7"].image_url)
+        self.assertEqual(
+            by_code["P_1"].to_dict()["image_url"],
+            "https://www.shufersal.co.il/medias/sys_master/p1.jpg?w=200&h=200",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1578,6 +1696,114 @@ class TestCoordinatorAndEntities(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sync["out_of_stock"]), 1)
         self.assertEqual(len(sync["not_found"]), 1)
         self.assertEqual(len(sync["ambiguous"]), 1)
+
+    async def test_search_products_prioritizes_previously_ordered_and_preserves_order(
+        self,
+    ) -> None:
+        # Populate 5 matching products in deterministic Shufersal relevance order
+        self.fake.catalog = {
+            "P_50001": {
+                "code": "P_50001",
+                "sku": "50001",
+                "name": "יוגורט טבעי א",
+                "brandName": "תנובה",
+                "unitDescription": "200 גרם",
+                "sellingMethod": {"code": "BY_UNIT"},
+                "stock": {"stockLevelStatus": {"code": "inStock"}},
+                "price": {"value": 5.0, "formattedValue": "₪5.00"},
+                "images": [{"format": "product", "url": "/medias/p50001.jpg"}],
+            },
+            "P_50002": {
+                "code": "P_50002",
+                "sku": "50002",
+                "name": "יוגורט ביו ב",
+                "brandName": "תנובה",
+                "unitDescription": "200 גרם",
+                "sellingMethod": {"code": "BY_UNIT"},
+                "stock": {"stockLevelStatus": {"code": "inStock"}},
+                "price": {"value": 5.5, "formattedValue": "₪5.50"},
+                "images": [
+                    {"format": "thumbnail", "url": "https://res.cloudinary.com/shufersal/p50002.png"}
+                ],
+            },
+            "P_50003": {
+                "code": "P_50003",
+                "sku": "50003",
+                "name": "יוגורט יווני ג",
+                "brandName": "שטראוס",
+                "unitDescription": "200 גרם",
+                "sellingMethod": {"code": "BY_UNIT"},
+                "stock": {"stockLevelStatus": {"code": "inStock"}},
+                "price": {"value": 6.0, "formattedValue": "₪6.00"},
+            },
+            "P_11110": {
+                "code": "P_11110",
+                "sku": "11110",
+                "name": "יוגורט עיזים ד",
+                "brandName": "גד",
+                "unitDescription": "200 גרם",
+                "sellingMethod": {"code": "BY_UNIT"},
+                "stock": {"stockLevelStatus": {"code": "inStock"}},
+                "price": {"value": 7.0, "formattedValue": "₪7.00"},
+                "images": [{"format": "product", "url": "/medias/p11110.jpg"}],
+            },
+            "P_66318": {
+                "code": "P_66318",
+                "sku": "66318",
+                "name": "יוגורט פרו ה",
+                "brandName": "תנובה",
+                "unitDescription": "200 גרם",
+                "sellingMethod": {"code": "BY_UNIT"},
+                "stock": {"stockLevelStatus": {"code": "inStock"}},
+                "price": {"value": 7.5, "formattedValue": "₪7.50"},
+            },
+        }
+
+        # Learn P_11110 from order history and P_50002 from manual catalog
+        await self.coordinator.async_import_order_history(max_orders=5)
+        await self.store.async_learn_barcode(
+            "96385074",
+            product_code="P_50002",
+            product_name="יוגורט ביו ב",
+            source="manual",
+        )
+        # Remap P_66318's barcode to a DIFFERENT product; P_66318 must NOT be falsely marked
+        await self.store.async_learn_barcode(
+            "7290000066318",
+            product_code="P_99999",
+            product_name="מוצר אחר",
+            source="manual",
+        )
+
+        # Full search: previously_ordered (P_50002, P_11110) first in original order,
+        # then unseen (P_50001, P_50003, P_66318) in original order
+        res = await self.coordinator.async_search_products("יוגורט", limit=5)
+        codes = [r["code"] for r in res["results"]]
+        self.assertEqual(codes, ["P_50002", "P_11110", "P_50001", "P_50003", "P_66318"])
+        self.assertEqual(
+            [r["previously_ordered"] for r in res["results"]],
+            [True, True, False, False, False],
+        )
+        self.assertEqual(
+            res["results"][0]["image_url"],
+            "https://res.cloudinary.com/shufersal/p50002.png",
+        )
+        self.assertEqual(
+            res["results"][1]["image_url"],
+            "https://www.shufersal.co.il/medias/p11110.jpg",
+        )
+        self.assertEqual(
+            res["results"][2]["image_url"],
+            "https://www.shufersal.co.il/medias/p50001.jpg",
+        )
+
+        # Smaller limit=2 fetches wider candidate pool, promotes P_50002 & P_11110, slices to 2
+        res_small = await self.coordinator.async_search_products("יוגורט", limit=2)
+        self.assertEqual(
+            [r["code"] for r in res_small["results"]],
+            ["P_50002", "P_11110"],
+        )
+        self.assertTrue(all(r["previously_ordered"] for r in res_small["results"]))
 
     async def test_entities_and_diagnostics_redaction(self) -> None:
         # Exact translation keys required by frontend strategy contract
@@ -2054,6 +2280,8 @@ class TestMetadataAndBlueprints(unittest.TestCase):
     def test_manifest_and_hacs_json(self) -> None:
         manifest = json.loads((INTEGRATION_DIR / "manifest.json").read_text("utf-8"))
         self.assertEqual(manifest["domain"], "shufersal")
+        self.assertEqual(manifest["version"], "1.1.0")
+        self.assertEqual(VERSION, "1.1.0")
         self.assertEqual(manifest["requirements"], [])
         self.assertTrue(manifest["config_flow"])
         # Hassfest key ordering: domain, name, then alphabetical

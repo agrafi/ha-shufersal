@@ -41,7 +41,9 @@ from .const import (
     DOMAIN,
     EVENT_BARCODE_SCANNED,
     MAX_QUANTITY,
+    MAX_SEARCH_LIMIT,
     MIN_QUANTITY,
+    MIN_SEARCH_LIMIT,
     SCAN_MODE_BOTH,
     SCAN_MODE_DIRECT_TO_CART,
     SCAN_MODE_SHOPPING_LIST,
@@ -245,12 +247,21 @@ class ShufersalCoordinator(DataUpdateCoordinator[ShufersalData]):
     async def async_search_products(
         self, query: str, limit: int = 8
     ) -> dict[str, Any]:
-        """Search Shufersal products and return the service response payload."""
+        """Search Shufersal products, prioritizing previously ordered items first."""
+        clamped_limit = max(MIN_SEARCH_LIMIT, min(MAX_SEARCH_LIMIT, int(limit)))
+        fetch_limit = min(max(clamped_limit * 2, 12), MAX_SEARCH_LIMIT)
         try:
-            products = await self.client.async_search_products(query, limit=limit)
+            products = await self.client.async_search_products(
+                query, limit=fetch_limit
+            )
         except ShufersalAuthError:
             self._handle_interactive_auth_error()
             raise
+        for prod in products:
+            if self.store.is_known_product(prod.code, barcode=prod.barcode):
+                prod.previously_ordered = True
+        products.sort(key=lambda prod: not prod.previously_ordered)
+        products = products[:clamped_limit]
         return {
             "query": query,
             "results": [prod.to_dict() for prod in products],

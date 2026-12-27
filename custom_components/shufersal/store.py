@@ -93,6 +93,21 @@ class ShufersalCatalogStore:
                 return dict(item)
         return None
 
+    def is_known_product(
+        self, product_code: str, *, barcode: str | None = None
+    ) -> bool:
+        """Return True if a product code (or matching barcode) exists in the learned catalog."""
+        code = (product_code or "").strip()
+        if code and self.lookup_product_code(code) is not None:
+            return True
+        if barcode:
+            hit = self.lookup_barcode(barcode)
+            if hit is not None:
+                hit_code = str(hit.get("product_code") or "").strip()
+                if not hit_code or not code or hit_code == code:
+                    return True
+        return False
+
     async def async_learn_barcode(
         self,
         barcode: str,

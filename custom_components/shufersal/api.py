@@ -120,6 +120,8 @@ class ShufersalProduct:
     in_stock: bool
     price: float | None
     price_text: str
+    image_url: str | None = None
+    previously_ordered: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Return the service-contract dictionary representation."""
@@ -134,6 +136,8 @@ class ShufersalProduct:
             "in_stock": self.in_stock,
             "price": self.price,
             "price_text": self.price_text,
+            "image_url": self.image_url,
+            "previously_ordered": self.previously_ordered,
         }
 
 
@@ -401,6 +405,72 @@ def parse_cart_summary(html_text: str) -> CartSummary:
     )
 
 
+_IMAGE_FORMAT_PRIORITY = ("product", "thumbnail", "small", "medium", "zoom")
+
+
+def _sanitize_image_url(raw: Any) -> str | None:
+    """Validate and normalize a product image URL to a safe https:// URL."""
+    if not isinstance(raw, str):
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return None
+    cleaned = html.unescape(raw).strip()
+    if not cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return None
+    if cleaned.startswith("/"):
+        if cleaned.startswith(("//", "/\\")) or cleaned == "/":
+            return None
+        cleaned = urljoin(DEFAULT_BASE_URL, cleaned)
+    parsed = urlparse(cleaned)
+    if (parsed.scheme or "").lower() != "https":
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if not parsed.hostname:
+        return None
+    if cleaned[:8].lower() == "https://":
+        cleaned = "https://" + cleaned[8:]
+    return cleaned
+
+
+def _extract_image_url(item: dict[str, Any]) -> str | None:
+    """Extract a sanitized https:// image URL from a Shufersal Hybris product dict."""
+    raw_images = item.get("images")
+    if isinstance(raw_images, list):
+        best_by_format: dict[str, tuple[int, str]] = {}
+        first_valid: str | None = None
+        for entry in raw_images:
+            if not isinstance(entry, dict):
+                continue
+            url = _sanitize_image_url(entry.get("url"))
+            if not url:
+                continue
+            if first_valid is None:
+                first_valid = url
+            fmt = str(entry.get("format") or "").strip().lower()
+            if fmt:
+                img_type = str(entry.get("imageType") or "").strip().upper()
+                type_rank = 0 if img_type == "PRIMARY" else 1
+                prev = best_by_format.get(fmt)
+                if prev is None or type_rank < prev[0]:
+                    best_by_format[fmt] = (type_rank, url)
+        for preferred in _IMAGE_FORMAT_PRIORITY:
+            if preferred in best_by_format:
+                return best_by_format[preferred][1]
+        if first_valid is not None:
+            return first_valid
+
+    for key in ("imageUrl", "thumbnailUrl", "image"):
+        val = item.get(key)
+        if isinstance(val, dict):
+            url = _sanitize_image_url(val.get("url"))
+        else:
+            url = _sanitize_image_url(val)
+        if url:
+            return url
+    return None
+
+
 def parse_search_results(payload: Any) -> list[ShufersalProduct]:
     """Parse `/online/he/search/results` JSON payload into ShufersalProduct records."""
     if not isinstance(payload, dict):
@@ -471,6 +541,7 @@ def parse_search_results(payload: Any) -> list[ShufersalProduct]:
                 in_stock=in_stock,
                 price=price_val,
                 price_text=price_text,
+                image_url=_extract_image_url(item),
             )
         )
     return products
@@ -1311,7 +1382,7 @@ class ShufersalApiClient:
         try:
             async with self._session.get(
                 url,
-                headers={"User-Agent": "ha-shufersal/1.0.0 (+https://github.com/agrafi/ha-shufersal)"},
+                headers={"User-Agent": "ha-shufersal/1.1.0 (+https://github.com/agrafi/ha-shufersal)"},
                 allow_redirects=False,
                 timeout=_OFF_TIMEOUT,
             ) as resp:

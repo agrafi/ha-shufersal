@@ -1,9 +1,9 @@
 /**
- * Shufersal Online — Built-in Home Assistant Barcode Scanner Card,
- * Dashboard Strategies & Status Badge.
+ * Shufersal Online — Built-in Home Assistant Search & Barcode Scanner Card,
+ * Dashboard Strategies & Status Badge (v1.1.0).
  *
  * Provides:
- *  - Custom card         `custom:shufersal-scanner-card` (Live camera & manual barcode scanner)
+ *  - Custom card         `custom:shufersal-scanner-card` (Hebrew RTL live search, product images & barcode scanner)
  *  - Dashboard strategy  `custom:shufersal`  (Settings -> Dashboards -> Add -> Community dashboards)
  *  - View strategy       `custom:shufersal`  (Drop a Shufersal Shopping tab into any dashboard)
  *  - Section strategy    `custom:shufersal`  (Add Section -> Automatic -> Community sections, HA 2026.11+)
@@ -16,10 +16,15 @@
 const DOMAIN = "shufersal";
 const DOCS_URL = "https://github.com/agrafi/ha-shufersal";
 const SHUFERSAL_CART_URL = "https://www.shufersal.co.il/online/he/cart";
+const DEFAULT_SCANNER_TITLE = "חיפוש והוספה לעגלת שופרסל";
 const ENTITY_ID_RE = /^[a-z0-9_]+\.[a-z0-9_]+$/;
 const SAFE_NAV_PATH_RE = /^\/(?!\/)[^\s"'<>\\\x00-\x1f\x7f]*$/;
+const SAFE_IMAGE_URL_RE = /^https:\/\/[^\s"'<>\\\x00-\x1f\x7f]+$/;
+const NUMERIC_BARCODE_RE = /^\d{8,13}$/;
 const HA_VERSION_RE = /^(\d{4})\.(\d{1,2})/;
 const SCAN_COOLDOWN_MS = 2500;
+const SEARCH_DEBOUNCE_MS = 350;
+const SEARCH_RESULT_LIMIT = 10;
 const BARCODE_FORMATS = ["ean_13", "ean_8", "upc_a", "upc_e", "code_128"];
 
 const BADGE_COLOR_VARS = {
@@ -64,6 +69,14 @@ function isSafeNavPath(path) {
   return typeof path === "string" && SAFE_NAV_PATH_RE.test(path);
 }
 
+function isSafeImageUrl(url) {
+  return typeof url === "string" && SAFE_IMAGE_URL_RE.test(url.trim());
+}
+
+function isNumericBarcode(text) {
+  return typeof text === "string" && NUMERIC_BARCODE_RE.test(text.trim());
+}
+
 function cleanLabel(text, fallback = "") {
   const s = String(text ?? "").replace(/[\x00-\x1f\x7f]/g, "").trim();
   return s || fallback;
@@ -78,14 +91,31 @@ function slugifyPath(raw, fallback = "shufersal") {
   return slug || fallback;
 }
 
-function formatShekels(val) {
+function parseShekelNumber(val) {
   if (val === null || val === undefined || val === "") return null;
   if (typeof val === "string" && ["unknown", "unavailable", "none"].includes(val.toLowerCase())) {
     return null;
   }
   const num = Number(val);
-  if (!Number.isFinite(num)) return null;
-  return `₪${num.toFixed(2)}`;
+  return Number.isFinite(num) ? num : null;
+}
+
+function formatShekels(val) {
+  const num = parseShekelNumber(val);
+  return num === null ? null : `₪${num.toFixed(2)}`;
+}
+
+function formatShekelsHe(val) {
+  const num = parseShekelNumber(val);
+  return num === null ? null : `${num.toFixed(2)} ₪`;
+}
+
+function sortSearchResults(items) {
+  if (!Array.isArray(items)) return [];
+  return items
+    .filter((item) => item && typeof item === "object")
+    .slice()
+    .sort((a, b) => Number(Boolean(b.previously_ordered)) - Number(Boolean(a.previously_ordered)));
 }
 
 function haAtLeast(hass, major, minor) {
@@ -302,34 +332,7 @@ function selectAccount(accounts, deviceId) {
   return accounts[0];
 }
 
-function findShoppingListEntity(config, hass, excludeEntityId = null) {
-  const states = hass?.states || {};
-  const entities = hass?.entities || {};
-
-  const isEligibleTodo = (id) => {
-    if (!isValidEntityId(id) || !id.startsWith("todo.")) return false;
-    if (id === excludeEntityId) return false;
-    if (!Object.hasOwn(states, id)) return false;
-    const reg = Object.hasOwn(entities, id) ? entities[id] : null;
-    if (reg && (reg.platform === DOMAIN || reg.disabled_by || reg.hidden_by || reg.hidden)) {
-      return false;
-    }
-    return true;
-  };
-
-  if (isEligibleTodo(config?.shopping_list_entity)) {
-    return config.shopping_list_entity;
-  }
-  if (isEligibleTodo("todo.shopping_list")) {
-    return "todo.shopping_list";
-  }
-  const todos = Object.keys(states).filter(isEligibleTodo).sort();
-  if (!todos.length) return null;
-  const preferred = todos.find((id) => id.includes("shopping") || id.includes("grocer"));
-  return preferred || todos[0];
-}
-
-function shouldRegenerateStrategy(oldHass, newHass, checkTodo = false) {
+function shouldRegenerateStrategy(oldHass, newHass) {
   if (!oldHass || !newHass) return true;
   if (oldHass.entities !== newHass.entities || oldHass.devices !== newHass.devices) return true;
   if (oldHass.config?.version !== newHass.config?.version) return true;
@@ -344,14 +347,6 @@ function shouldRegenerateStrategy(oldHass, newHass, checkTodo = false) {
     }
     const eid = entry.entity_id || key;
     if (!oldStates[eid] && newStates[eid]) return true;
-  }
-  if (checkTodo) {
-    const isExternalTodo = (id) =>
-      id.startsWith("todo.") && (Object.hasOwn(entities, id) ? entities[id]?.platform !== DOMAIN : true);
-    const hadTodo = Object.keys(oldStates).some(isExternalTodo);
-    if (!hadTodo && Object.keys(newStates).some(isExternalTodo)) {
-      return true;
-    }
   }
   return false;
 }
@@ -386,34 +381,6 @@ async function callServiceWithResponse(hass, domain, service, serviceData = {}, 
   throw new Error("Home Assistant service API is unavailable.");
 }
 
-function countField(v) {
-  if (Array.isArray(v)) return v.length;
-  const n = Number(v);
-  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
-}
-
-function formatSyncSummary(resp) {
-  if (!resp || typeof resp !== "object") {
-    return "Shopping list sync triggered.";
-  }
-  const added = countField(resp.added);
-  const already = countField(resp.already_in_cart);
-  const ambiguous = countField(resp.ambiguous);
-  const oos = countField(resp.out_of_stock);
-  const byWeight = countField(resp.by_weight);
-  const notFound = countField(resp.not_found);
-
-  const parts = [];
-  if (added > 0) parts.push(`Added ${added}`);
-  if (already > 0) parts.push(`${already} already in cart`);
-  if (ambiguous > 0) parts.push(`${ambiguous} ambiguous`);
-  if (oos > 0) parts.push(`${oos} out of stock`);
-  if (byWeight > 0) parts.push(`${byWeight} by weight`);
-  if (notFound > 0) parts.push(`${notFound} not found`);
-
-  return parts.length ? parts.join(", ") : "Shopping list is already synced.";
-}
-
 function buildEmptyViewBody() {
   return {
     type: "sections",
@@ -441,7 +408,7 @@ function buildEmptyViewBody() {
   };
 }
 
-function buildAccountViewBody(account, shoppingListEntity, caps) {
+function buildAccountViewBody(account, caps) {
   const r = account.roles;
   const badges = [];
   if (r.cart_total) {
@@ -487,42 +454,43 @@ function buildAccountViewBody(account, shoppingListEntity, caps) {
       {
         type: "markdown",
         content:
-          "Your Shufersal Online session expired. Open **Settings → Devices & services → Shufersal** to re-authenticate. Scanned barcodes will safely fall back to your Home Shopping List until reconnected.",
+          "Your Shufersal Online session expired. Open **Settings → Devices & services → Shufersal** to re-authenticate and resume live cart updates.",
         grid_options: { columns: 6, rows: "auto" },
       },
     ];
     sections.push({
       type: "grid",
-      column_span: 4,
+      column_span: 3,
       background: true,
       visibility: [{ condition: "state", entity: r.session_active, state_not: "on" }],
       cards: alertCards,
     });
   }
 
-  // Section 1: Barcode Scanner & Quick Actions
+  // Section 1: Search & Scan Card + Cart Total / Savings / Items tiles
   const scannerCards = [
     {
       type: "heading",
-      heading: "Barcode Scanner & Quick Actions",
+      heading: "Search & Scan",
       icon: "mdi:barcode-scan",
       heading_style: "title",
     },
     {
       type: "custom:shufersal-scanner-card",
-      title: "Barcode Scanner",
+      title: DEFAULT_SCANNER_TITLE,
       ...(account.deviceId && account.deviceId !== "default" ? { device_id: account.deviceId } : {}),
       grid_options: { columns: 12, rows: "auto" },
     },
   ];
-  const hasTotalAndSavings = Boolean(r.cart_total && r.cart_savings);
+  const statCount = [r.cart_total, r.cart_savings, r.cart_items].filter(Boolean).length;
+  const statCols = statCount === 3 ? 4 : statCount === 2 ? 6 : 12;
   if (r.cart_total) {
     scannerCards.push({
       type: "tile",
       entity: r.cart_total,
       name: "Cart Total",
       color: "green",
-      grid_options: { columns: hasTotalAndSavings ? 6 : 12, rows: 1 },
+      grid_options: { columns: statCols, rows: 1 },
     });
   }
   if (r.cart_savings) {
@@ -531,25 +499,25 @@ function buildAccountViewBody(account, shoppingListEntity, caps) {
       entity: r.cart_savings,
       name: "Cart Savings",
       color: "teal",
-      grid_options: { columns: hasTotalAndSavings ? 6 : 12, rows: 1 },
+      grid_options: { columns: statCols, rows: 1 },
     });
   }
-  if (r.last_scanned_product) {
+  if (r.cart_items) {
     scannerCards.push({
       type: "tile",
-      entity: r.last_scanned_product,
-      name: "Last Scanned",
+      entity: r.cart_items,
+      name: "Cart Items",
       color: "blue",
-      grid_options: { columns: 12, rows: 1 },
+      grid_options: { columns: statCols, rows: 1 },
     });
   }
   sections.push({ type: "grid", background: true, cards: scannerCards });
 
-  // Section 2: Shufersal Live Cart
+  // Section 2: Live Shufersal Cart (todo.*_cart) + Refresh Cart
   const cartCards = [
     {
       type: "heading",
-      heading: "Shufersal Live Cart",
+      heading: "Live Shufersal Cart",
       icon: "mdi:cart",
       heading_style: "title",
       ...(r.cart_items
@@ -584,50 +552,7 @@ function buildAccountViewBody(account, shoppingListEntity, caps) {
   }
   sections.push({ type: "grid", background: true, cards: cartCards });
 
-  // Section 3: Home Shopping List
-  const listCards = [
-    {
-      type: "heading",
-      heading: "Home Shopping List",
-      icon: "mdi:format-list-checks",
-      heading_style: "title",
-    },
-  ];
-  if (shoppingListEntity) {
-    listCards.push({
-      type: "todo-list",
-      entity: shoppingListEntity,
-      title: "Shopping List",
-      grid_options: { columns: 12, rows: "auto" },
-    });
-  } else {
-    listCards.push({
-      type: "markdown",
-      content:
-        "No local Home Assistant `todo.*` shopping list was detected. Enable the built-in **Shopping List** or **Local To-do** integration to use offline fallback and one-tap sync.",
-      grid_options: { columns: 12, rows: "auto" },
-    });
-  }
-  if (r.sync_shopping_list) {
-    listCards.push(
-      makeActionCard(caps, {
-        label: "Sync to Shufersal Cart",
-        description: "Match & push shopping list items",
-        icon: "mdi:cart-arrow-down",
-        color: "green",
-        columns: 12,
-        rows: 1,
-        tap_action: {
-          action: "perform-action",
-          perform_action: "button.press",
-          target: { entity_id: r.sync_shopping_list },
-        },
-      })
-    );
-  }
-  sections.push({ type: "grid", background: true, cards: listCards });
-
-  // Section 4: Orders & Delivery
+  // Section 3: Orders & Delivery
   const orderCards = [
     {
       type: "heading",
@@ -670,7 +595,7 @@ function buildAccountViewBody(account, shoppingListEntity, caps) {
     orderCards.push(
       makeActionCard(caps, {
         label: "Import Order History",
-        description: "Build personal barcode dictionary",
+        description: "Build personal barcode & favorites catalog",
         icon: "mdi:history",
         color: "amber",
         columns: 12,
@@ -687,7 +612,7 @@ function buildAccountViewBody(account, shoppingListEntity, caps) {
 
   return {
     type: "sections",
-    max_columns: 4,
+    max_columns: 3,
     badges,
     sections,
   };
@@ -726,7 +651,7 @@ function buildCompactSection(account, config, caps) {
     heading,
     {
       type: "custom:shufersal-scanner-card",
-      title: "Quick Barcode Scan",
+      title: DEFAULT_SCANNER_TITLE,
       ...(account.deviceId && account.deviceId !== "default" ? { device_id: account.deviceId } : {}),
       grid_options: { columns: 12, rows: "auto" },
     },
@@ -759,18 +684,18 @@ function buildCompactSection(account, config, caps) {
       grid_options: { columns: 12, rows: 1 },
     });
   }
-  if (r.sync_shopping_list) {
+  if (r.refresh_cart) {
     cards.push(
       makeActionCard(caps, {
-        label: "Sync List to Cart",
-        icon: "mdi:cart-arrow-down",
-        color: "green",
+        label: "Refresh Cart",
+        icon: "mdi:refresh",
+        color: "blue-grey",
         columns: 12,
         rows: 1,
         tap_action: {
           action: "perform-action",
           perform_action: "button.press",
-          target: { entity_id: r.sync_shopping_list },
+          target: { entity_id: r.refresh_cart },
         },
       })
     );
@@ -878,7 +803,7 @@ class ShufersalScannerCard extends HTMLElement {
   static getStubConfig() {
     return {
       type: "custom:shufersal-scanner-card",
-      title: "Shufersal Barcode Scanner",
+      title: DEFAULT_SCANNER_TITLE,
     };
   }
 
@@ -898,7 +823,7 @@ class ShufersalScannerCard extends HTMLElement {
     super();
     this.attachShadow({ mode: "open" });
     this._config = {
-      title: "Shufersal Barcode Scanner",
+      title: DEFAULT_SCANNER_TITLE,
       default_quantity: 1,
       show_camera: true,
       sound_enabled: true,
@@ -915,6 +840,8 @@ class ShufersalScannerCard extends HTMLElement {
     this._lastScannedAt = 0;
     this._pendingUnknownBarcode = null;
     this._audioCtx = null;
+    this._searchTimer = null;
+    this._searchGen = 0;
 
     this._cachedAccount = null;
     this._lastEntities = null;
@@ -935,7 +862,7 @@ class ShufersalScannerCard extends HTMLElement {
 
   setConfig(config) {
     const next = {
-      title: "Shufersal Barcode Scanner",
+      title: DEFAULT_SCANNER_TITLE,
       default_quantity: 1,
       show_camera: true,
       sound_enabled: true,
@@ -950,9 +877,8 @@ class ShufersalScannerCard extends HTMLElement {
     this._lastSummaryRefs = null;
     this._lastSummarySig = "";
 
-    this._titleEl.textContent = cleanLabel(next.title, "Shufersal Barcode Scanner");
-    this._qtyInput.value = String(next.default_quantity);
-    this._camRow.style.display = next.show_camera === false ? "none" : "flex";
+    this._titleEl.textContent = cleanLabel(next.title, DEFAULT_SCANNER_TITLE);
+    this._camBtn.style.display = next.show_camera === false ? "none" : "inline-flex";
     this._syncSoundButton();
     this._updateSummaryPill();
   }
@@ -964,6 +890,8 @@ class ShufersalScannerCard extends HTMLElement {
 
   disconnectedCallback() {
     this._stopCamera();
+    this._cancelSearchDebounce();
+    this._searchGen++;
     if (this._audioCtx && typeof this._audioCtx.close === "function") {
       try {
         this._audioCtx.close();
@@ -974,35 +902,57 @@ class ShufersalScannerCard extends HTMLElement {
     }
   }
 
+  _defaultQuantity() {
+    const q = Number(this._config?.default_quantity);
+    return Number.isInteger(q) && q >= 1 && q <= 99 ? q : 1;
+  }
+
+  _cancelSearchDebounce() {
+    if (this._searchTimer !== null) {
+      clearTimeout(this._searchTimer);
+      this._searchTimer = null;
+    }
+  }
+
   _buildDom() {
     const style = document.createElement("style");
     style.textContent =
-      ":host{display:block}" +
-      "ha-card{padding:14px;display:flex;flex-direction:column;gap:12px;" +
+      ":host{display:block;direction:rtl}" +
+      "ha-card{padding:14px;display:flex;flex-direction:column;gap:12px;direction:rtl;" +
       "font-family:var(--paper-font-body1_-_font-family,inherit);color:var(--primary-text-color);box-sizing:border-box}" +
       ".hdr{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}" +
-      ".hdr-left{display:flex;align-items:center;gap:8px;min-width:0}" +
+      ".hdr-start{display:flex;align-items:center;gap:8px;min-width:0}" +
       ".hdr-icon{color:#E30613;--mdc-icon-size:22px;flex-shrink:0}" +
-      ".title{font-size:16px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}" +
-      ".hdr-right{display:flex;align-items:center;gap:6px;flex-wrap:wrap}" +
+      ".title{font-size:16px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}" +
+      ".hdr-end{display:flex;align-items:center;gap:6px;flex-wrap:wrap}" +
       ".pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:9999px;" +
       "font-size:12px;font-weight:600;background:var(--secondary-background-color,rgba(127,127,127,.12));" +
       "border:1px solid var(--divider-color,rgba(127,127,127,.2))}" +
       ".dot{width:8px;height:8px;border-radius:50%;background:var(--blue-grey-color,#607d8b);flex-shrink:0}" +
       ".dot.ok{background:var(--green-color,#43a047)}" +
       ".dot.err{background:var(--red-color,#db4437)}" +
-      ".icon-btn{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;" +
+      ".icon-btn{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;" +
       "border-radius:50%;border:1px solid var(--divider-color,rgba(127,127,127,.25));" +
-      "background:transparent;color:var(--primary-text-color);cursor:pointer;padding:0}" +
-      ".icon-btn:focus-visible,.btn:focus-visible,input:focus-visible{outline:2px solid var(--primary-color,#03a9f4);outline-offset:1px}" +
-      ".cam-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}" +
+      "background:transparent;color:var(--primary-text-color);cursor:pointer;padding:0;flex-shrink:0}" +
+      ".icon-btn:focus-visible,.btn:focus-visible,.qty-btn:focus-visible,input:focus-visible{" +
+      "outline:2px solid var(--primary-color,#03a9f4);outline-offset:1px}" +
       ".btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:8px 12px;" +
-      "border-radius:8px;border:1px solid var(--divider-color,rgba(127,127,127,.28));" +
+      "border-radius:10px;border:1px solid var(--divider-color,rgba(127,127,127,.28));" +
       "background:var(--secondary-background-color,rgba(127,127,127,.1));color:var(--primary-text-color);" +
-      "font-size:13px;font-weight:600;cursor:pointer;min-height:38px;box-sizing:border-box}" +
+      "font-size:13px;font-weight:600;cursor:pointer;min-height:40px;box-sizing:border-box;white-space:nowrap}" +
       ".btn.primary{background:#E30613;border-color:#E30613;color:#fff}" +
       ".btn.secondary{background:var(--primary-color,#03a9f4);border-color:var(--primary-color,#03a9f4);color:#fff}" +
-      ".btn[disabled]{opacity:.55;cursor:not-allowed}" +
+      ".btn.checkout{min-height:32px;padding:4px 10px;font-size:12px;border-radius:9999px;" +
+      "color:#E30613;border-color:rgba(227,6,19,.35);background:rgba(227,6,19,.07)}" +
+      ".btn.checkout ha-icon{--mdc-icon-size:15px}" +
+      ".btn[disabled],.qty-btn[disabled]{opacity:.5;cursor:not-allowed}" +
+      ".unified-bar{display:flex;gap:8px;align-items:stretch}" +
+      "@media(max-width:420px){.unified-bar{flex-wrap:wrap}}" +
+      ".search-in{flex:1 1 180px;min-width:0;padding:10px 12px;border-radius:10px;" +
+      "border:1px solid var(--divider-color,rgba(127,127,127,.35));background:var(--card-background-color,transparent);" +
+      "color:var(--primary-text-color);font-size:15px;min-height:44px;box-sizing:border-box}" +
+      ".cam-btn,.search-btn{min-height:44px;flex-shrink:0}" +
+      ".cam-btn ha-icon,.search-btn ha-icon{--mdc-icon-size:19px}" +
       ".cam-box{display:none;position:relative;border-radius:10px;overflow:hidden;background:#000;max-height:240px}" +
       ".cam-box.active{display:block}" +
       ".cam-box video{width:100%;max-height:240px;object-fit:cover;display:block}" +
@@ -1010,13 +960,35 @@ class ShufersalScannerCard extends HTMLElement {
       ".cam-msg{display:none;font-size:12px;color:var(--secondary-text-color);background:var(--secondary-background-color,rgba(127,127,127,.1));" +
       "padding:8px 10px;border-radius:8px}" +
       ".cam-msg.visible{display:block}" +
-      ".form-row{display:flex;gap:8px;align-items:stretch;flex-wrap:wrap}" +
-      ".code-in{flex:1 1 160px;min-width:0;padding:8px 10px;border-radius:8px;" +
-      "border:1px solid var(--divider-color,rgba(127,127,127,.35));background:var(--card-background-color,transparent);" +
-      "color:var(--primary-text-color);font-size:14px;min-height:38px;box-sizing:border-box}" +
-      ".qty-in{width:64px;padding:8px 6px;border-radius:8px;text-align:center;" +
-      "border:1px solid var(--divider-color,rgba(127,127,127,.35));background:var(--card-background-color,transparent);" +
-      "color:var(--primary-text-color);font-size:14px;min-height:38px;box-sizing:border-box}" +
+      ".search-status{display:none;font-size:12px;color:var(--secondary-text-color);padding:0 2px}" +
+      ".search-status.visible{display:block}" +
+      ".results-list{display:flex;flex-direction:column;gap:8px;max-height:480px;overflow-y:auto}" +
+      ".prod-row{display:flex;align-items:center;gap:10px;padding:10px;border-radius:12px;" +
+      "border:1px solid var(--divider-color,rgba(127,127,127,.22));" +
+      "background:var(--ha-card-background,var(--card-background-color,#fff));box-sizing:border-box}" +
+      ".prod-row.prev-ordered{border-color:rgba(245,158,11,.55);background:rgba(245,158,11,.06)}" +
+      ".prod-row.oos{opacity:.68}" +
+      ".prod-thumb{width:56px;height:56px;border-radius:10px;overflow:hidden;flex-shrink:0;" +
+      "display:flex;align-items:center;justify-content:center;background:var(--secondary-background-color,rgba(127,127,127,.1))}" +
+      ".thumb-img{width:100%;height:100%;object-fit:contain;display:block;background:#fff}" +
+      ".thumb-fallback{--mdc-icon-size:28px;color:var(--secondary-text-color);display:inline-flex}" +
+      ".prod-info{flex:1 1 0;min-width:0;display:flex;flex-direction:column;gap:3px}" +
+      ".prod-badges{display:flex;flex-wrap:wrap;gap:4px}" +
+      ".badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:9999px;font-size:11px;font-weight:700;line-height:1.25}" +
+      ".badge.prev-badge{background:rgba(255,193,7,.22);color:var(--primary-text-color);border:1px solid rgba(255,166,0,.6)}" +
+      ".badge.oos-badge{background:rgba(219,68,55,.15);color:var(--red-color,#db4437)}" +
+      ".badge.weight-badge{background:rgba(3,155,229,.15);color:var(--blue-color,#039be5)}" +
+      ".prod-name{font-size:14px;font-weight:600;line-height:1.3;word-break:break-word}" +
+      ".prod-sub{font-size:12px;color:var(--secondary-text-color);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}" +
+      ".prod-price{font-size:14px;font-weight:700;color:var(--primary-text-color)}" +
+      ".prod-ctrl{display:flex;flex-direction:column;align-items:stretch;gap:6px;flex-shrink:0}" +
+      ".qty-stepper{display:inline-flex;align-items:center;justify-content:center;gap:2px;" +
+      "border:1px solid var(--divider-color,rgba(127,127,127,.28));border-radius:8px;padding:2px}" +
+      ".qty-btn{width:30px;height:30px;border:none;border-radius:6px;background:transparent;" +
+      "color:var(--primary-text-color);font-size:16px;font-weight:700;cursor:pointer;" +
+      "display:inline-flex;align-items:center;justify-content:center;padding:0}" +
+      ".qty-val{min-width:22px;text-align:center;font-size:13px;font-weight:600}" +
+      ".add-btn{min-height:36px;padding:6px 12px;font-size:13px;font-weight:700}" +
       ".banner{display:none;padding:10px 12px;border-radius:10px;border:1px solid var(--divider-color,rgba(127,127,127,.25));" +
       "flex-direction:column;gap:4px}" +
       ".banner.visible{display:flex}" +
@@ -1036,51 +1008,62 @@ class ShufersalScannerCard extends HTMLElement {
       ".learn-box.visible{display:flex}" +
       ".learn-hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;font-weight:600}" +
       ".learn-results{display:flex;flex-direction:column;gap:6px}" +
-      ".res-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:8px;" +
+      ".learn-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:10px;" +
       "border:1px solid var(--divider-color,rgba(127,127,127,.25));background:var(--ha-card-background,var(--card-background-color,#fff));" +
       "color:var(--primary-text-color);cursor:pointer;text-align:start;width:100%;box-sizing:border-box}" +
-      ".res-item:hover{border-color:#E30613}" +
-      ".res-meta{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}" +
-      ".res-name{font-size:13px;font-weight:600;word-break:break-word}" +
-      ".res-sub{font-size:11px;color:var(--secondary-text-color)}" +
-      ".res-price{font-size:13px;font-weight:600;white-space:nowrap}" +
-      ".actions{display:flex;gap:8px;flex-wrap:wrap}" +
-      ".actions .btn{flex:1 1 140px}" +
-      ".toast{display:none;font-size:12px;font-weight:500;padding:8px 10px;border-radius:8px;" +
-      "background:var(--secondary-background-color,rgba(127,127,127,.14));color:var(--primary-text-color)}" +
-      ".toast.visible{display:block}";
+      ".learn-item:hover{border-color:#E30613}" +
+      ".toast{display:none;font-size:13px;font-weight:600;padding:8px 12px;border-radius:10px;" +
+      "background:rgba(67,160,71,.15);border:1px solid rgba(67,160,71,.4);color:var(--primary-text-color)}" +
+      ".toast.visible{display:block}" +
+      ".toast.error{background:rgba(219,68,55,.12);border-color:rgba(219,68,55,.4)}";
 
     const card = document.createElement("ha-card");
+    card.setAttribute("dir", "rtl");
+    this._card = card;
 
     // Header
     const hdr = document.createElement("div");
     hdr.className = "hdr";
 
-    const hdrLeft = document.createElement("div");
-    hdrLeft.className = "hdr-left";
+    const hdrStart = document.createElement("div");
+    hdrStart.className = "hdr-start";
     const hdrIcon = document.createElement("ha-icon");
     hdrIcon.className = "hdr-icon";
-    hdrIcon.setAttribute("icon", "mdi:barcode-scan");
+    hdrIcon.setAttribute("icon", "mdi:cart-plus");
     this._titleEl = document.createElement("span");
     this._titleEl.className = "title";
-    this._titleEl.textContent = "Shufersal Barcode Scanner";
-    hdrLeft.append(hdrIcon, this._titleEl);
+    this._titleEl.textContent = DEFAULT_SCANNER_TITLE;
+    hdrStart.append(hdrIcon, this._titleEl);
 
-    const hdrRight = document.createElement("div");
-    hdrRight.className = "hdr-right";
+    const hdrEnd = document.createElement("div");
+    hdrEnd.className = "hdr-end";
 
     this._summaryPill = document.createElement("div");
     this._summaryPill.className = "pill";
     this._sessionDot = document.createElement("span");
     this._sessionDot.className = "dot";
     this._summaryText = document.createElement("span");
-    this._summaryText.textContent = "Cart ready";
+    this._summaryText.textContent = "העגלה מוכנה";
     this._summaryPill.append(this._sessionDot, this._summaryText);
+
+    this._openCartBtn = document.createElement("button");
+    this._openCartBtn.type = "button";
+    this._openCartBtn.className = "btn checkout";
+    const openIcon = document.createElement("ha-icon");
+    openIcon.setAttribute("icon", "mdi:open-in-new");
+    const openLbl = document.createElement("span");
+    openLbl.textContent = "לתשלום בשופרסל";
+    this._openCartBtn.append(openIcon, openLbl);
+    this._openCartBtn.addEventListener("click", () => {
+      if (typeof window !== "undefined" && typeof window.open === "function") {
+        window.open(SHUFERSAL_CART_URL, "_blank", "noopener,noreferrer");
+      }
+    });
 
     this._soundBtn = document.createElement("button");
     this._soundBtn.type = "button";
     this._soundBtn.className = "icon-btn";
-    this._soundBtn.setAttribute("aria-label", "Toggle scanner sound");
+    this._soundBtn.setAttribute("aria-label", "הפעלה או השתקה של צליל סריקה");
     this._soundIcon = document.createElement("ha-icon");
     this._soundBtn.appendChild(this._soundIcon);
     this._soundBtn.addEventListener("click", () => {
@@ -1088,19 +1071,32 @@ class ShufersalScannerCard extends HTMLElement {
       this._syncSoundButton();
     });
 
-    hdrRight.append(this._summaryPill, this._soundBtn);
-    hdr.append(hdrLeft, hdrRight);
+    hdrEnd.append(this._summaryPill, this._openCartBtn, this._soundBtn);
+    hdr.append(hdrStart, hdrEnd);
 
-    // Camera controls & preview
-    this._camRow = document.createElement("div");
-    this._camRow.className = "cam-row";
+    // Unified RTL search + camera scan bar
+    this._form = document.createElement("form");
+    this._form.className = "unified-bar";
+
+    this._searchInput = document.createElement("input");
+    this._searchInput.type = "text";
+    this._searchInput.className = "search-in";
+    this._searchInput.setAttribute("dir", "rtl");
+    this._searchInput.setAttribute("autocomplete", "off");
+    this._searchInput.setAttribute("aria-label", "חפש מוצר בשופרסל או הקלד ברקוד");
+    this._searchInput.placeholder = "חפש מוצר בשופרסל או הקלד ברקוד...";
+    this._barcodeInput = this._searchInput;
+
+    this._searchInput.addEventListener("input", () => this._onSearchInput());
+
     this._camBtn = document.createElement("button");
     this._camBtn.type = "button";
-    this._camBtn.className = "btn primary";
+    this._camBtn.className = "btn cam-btn";
+    this._camBtn.setAttribute("aria-label", "סריקת מצלמה");
     this._camBtnIcon = document.createElement("ha-icon");
     this._camBtnIcon.setAttribute("icon", "mdi:camera");
     this._camBtnLabel = document.createElement("span");
-    this._camBtnLabel.textContent = "Start Camera Scan";
+    this._camBtnLabel.textContent = "סריקה";
     this._camBtn.append(this._camBtnIcon, this._camBtnLabel);
     this._camBtn.addEventListener("click", () => {
       if (this._cameraActive) {
@@ -1109,8 +1105,25 @@ class ShufersalScannerCard extends HTMLElement {
         this._startCamera();
       }
     });
-    this._camRow.appendChild(this._camBtn);
 
+    this._searchBtn = document.createElement("button");
+    this._searchBtn.type = "submit";
+    this._searchBtn.className = "btn primary search-btn";
+    this._searchBtn.setAttribute("aria-label", "חיפוש");
+    const searchIcon = document.createElement("ha-icon");
+    searchIcon.setAttribute("icon", "mdi:magnify");
+    const searchLbl = document.createElement("span");
+    searchLbl.textContent = "חיפוש";
+    this._searchBtn.append(searchIcon, searchLbl);
+    this._submitBtn = this._searchBtn;
+
+    this._form.append(this._searchInput, this._camBtn, this._searchBtn);
+    this._form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      this._handleUnifiedSubmit();
+    });
+
+    // Camera message & video preview
     this._camMsg = document.createElement("div");
     this._camMsg.className = "cam-msg";
 
@@ -1125,45 +1138,12 @@ class ShufersalScannerCard extends HTMLElement {
     guide.className = "cam-guide";
     this._camBox.append(this._video, guide);
 
-    // Manual barcode / HID keyboard-wedge form
-    this._form = document.createElement("form");
-    this._form.className = "form-row";
-    this._barcodeInput = document.createElement("input");
-    this._barcodeInput.type = "text";
-    this._barcodeInput.className = "code-in";
-    this._barcodeInput.setAttribute("dir", "ltr");
-    this._barcodeInput.setAttribute("inputmode", "numeric");
-    this._barcodeInput.setAttribute("autocomplete", "off");
-    this._barcodeInput.setAttribute("aria-label", "Barcode or SKU");
-    this._barcodeInput.placeholder = "Scan or type barcode / SKU...";
+    // Toast feedback
+    this._toast = document.createElement("div");
+    this._toast.className = "toast";
+    this._toast.setAttribute("role", "status");
 
-    this._qtyInput = document.createElement("input");
-    this._qtyInput.type = "number";
-    this._qtyInput.className = "qty-in";
-    this._qtyInput.min = "1";
-    this._qtyInput.max = "99";
-    this._qtyInput.value = "1";
-    this._qtyInput.setAttribute("aria-label", "Quantity");
-
-    this._submitBtn = document.createElement("button");
-    this._submitBtn.type = "submit";
-    this._submitBtn.className = "btn secondary";
-    this._submitBtn.textContent = "Add";
-
-    this._form.append(this._barcodeInput, this._qtyInput, this._submitBtn);
-    this._form.addEventListener("submit", (ev) => {
-      ev.preventDefault();
-      const raw = cleanLabel(this._barcodeInput.value, "");
-      if (!raw) return;
-      const qty = Math.max(1, Math.min(99, Math.trunc(Number(this._qtyInput.value) || 1)));
-      this._barcodeInput.value = "";
-      this._handleBarcode(raw, qty);
-      if (typeof this._barcodeInput.focus === "function") {
-        this._barcodeInput.focus();
-      }
-    });
-
-    // Live Result Banner
+    // Live scan result banner
     this._banner = document.createElement("div");
     this._banner.className = "banner";
     this._banner.setAttribute("role", "status");
@@ -1183,88 +1163,62 @@ class ShufersalScannerCard extends HTMLElement {
     this._bannerMsg.setAttribute("dir", "auto");
     this._banner.append(bannerTop, this._bannerBadge, this._bannerMsg);
 
+    // Live search status & results list
+    this._searchStatusEl = document.createElement("div");
+    this._searchStatusEl.className = "search-status";
+    this._searchStatusEl.setAttribute("role", "status");
+
+    this._resultsEl = document.createElement("div");
+    this._resultsEl.className = "results-list";
+
     // Inline Unknown Barcode -> Search & Remember helper
     this._learnBox = document.createElement("div");
     this._learnBox.className = "learn-box";
     const learnHdr = document.createElement("div");
     learnHdr.className = "learn-hdr";
     this._learnTitle = document.createElement("span");
-    this._learnTitle.textContent = "Unknown barcode — Search & Remember";
+    this._learnTitle.textContent = "ברקוד לא מוכר — חיפוש ושמירה";
     const learnClose = document.createElement("button");
     learnClose.type = "button";
     learnClose.className = "btn";
-    learnClose.textContent = "Dismiss";
+    learnClose.textContent = "סגור";
     learnClose.addEventListener("click", () => this._hideLearnBox());
     learnHdr.append(this._learnTitle, learnClose);
 
-    this._searchForm = document.createElement("form");
-    this._searchForm.className = "form-row";
-    this._searchInput = document.createElement("input");
-    this._searchInput.type = "text";
-    this._searchInput.className = "code-in";
-    this._searchInput.setAttribute("dir", "auto");
-    this._searchInput.setAttribute("aria-label", "Search Shufersal products");
-    this._searchInput.placeholder = "Search product name (Hebrew or English)...";
-    this._searchBtn = document.createElement("button");
-    this._searchBtn.type = "submit";
-    this._searchBtn.className = "btn secondary";
-    this._searchBtn.textContent = "Search";
-    this._searchForm.append(this._searchInput, this._searchBtn);
-    this._searchForm.addEventListener("submit", (ev) => {
+    this._learnForm = document.createElement("form");
+    this._learnForm.className = "unified-bar";
+    this._learnInput = document.createElement("input");
+    this._learnInput.type = "text";
+    this._learnInput.className = "search-in";
+    this._learnInput.setAttribute("dir", "rtl");
+    this._learnInput.setAttribute("aria-label", "חיפוש מוצר לשיוך ברקוד");
+    this._learnInput.placeholder = "חפש שם מוצר לשיוך הברקוד...";
+    this._learnBtn = document.createElement("button");
+    this._learnBtn.type = "submit";
+    this._learnBtn.className = "btn secondary";
+    this._learnBtn.textContent = "חפש";
+    this._learnForm.append(this._learnInput, this._learnBtn);
+    this._learnForm.addEventListener("submit", (ev) => {
       ev.preventDefault();
-      this._runProductSearch(cleanLabel(this._searchInput.value, ""));
+      this._runLearnSearch(cleanLabel(this._learnInput.value, ""));
     });
 
     this._learnStatus = document.createElement("div");
     this._learnStatus.className = "banner-msg";
     this._learnResults = document.createElement("div");
     this._learnResults.className = "learn-results";
-    this._learnBox.append(learnHdr, this._searchForm, this._learnStatus, this._learnResults);
-
-    // Quick Action Bar
-    const actions = document.createElement("div");
-    actions.className = "actions";
-
-    this._syncBtn = document.createElement("button");
-    this._syncBtn.type = "button";
-    this._syncBtn.className = "btn";
-    const syncIcon = document.createElement("ha-icon");
-    syncIcon.setAttribute("icon", "mdi:cart-arrow-down");
-    const syncLbl = document.createElement("span");
-    syncLbl.textContent = "Sync List → Cart";
-    this._syncBtn.append(syncIcon, syncLbl);
-    this._syncBtn.addEventListener("click", () => this._runSyncShoppingList());
-
-    this._openCartBtn = document.createElement("button");
-    this._openCartBtn.type = "button";
-    this._openCartBtn.className = "btn";
-    const openIcon = document.createElement("ha-icon");
-    openIcon.setAttribute("icon", "mdi:open-in-new");
-    const openLbl = document.createElement("span");
-    openLbl.textContent = "Open Shufersal Cart";
-    this._openCartBtn.append(openIcon, openLbl);
-    this._openCartBtn.addEventListener("click", () => {
-      if (typeof window !== "undefined" && typeof window.open === "function") {
-        window.open(SHUFERSAL_CART_URL, "_blank", "noopener,noreferrer");
-      }
-    });
-
-    actions.append(this._syncBtn, this._openCartBtn);
-
-    this._toast = document.createElement("div");
-    this._toast.className = "toast";
-    this._toast.setAttribute("role", "status");
+    this._learnBox.append(learnHdr, this._learnForm, this._learnStatus, this._learnResults);
 
     card.append(
       hdr,
-      this._camRow,
+      this._form,
       this._camMsg,
       this._camBox,
-      this._form,
+      this._toast,
       this._banner,
-      this._learnBox,
-      actions,
-      this._toast
+      this._searchStatusEl,
+      this._resultsEl,
+      this._learnBox
     );
     this.shadowRoot.append(style, card);
     this._syncSoundButton();
@@ -1322,7 +1276,7 @@ class ShufersalScannerCard extends HTMLElement {
     }
 
     let dotClass = "dot";
-    let text = "Cart ready";
+    let text = "העגלה מוכנה";
     if (acct) {
       const r = acct.roles;
       const sess = r.session_active && Object.hasOwn(states, r.session_active) ? states[r.session_active]?.state : undefined;
@@ -1331,20 +1285,19 @@ class ShufersalScannerCard extends HTMLElement {
 
       const itemsRaw = r.cart_items && Object.hasOwn(states, r.cart_items) ? states[r.cart_items]?.state : undefined;
       const itemsNum = itemsRaw !== undefined ? Number(itemsRaw) : NaN;
-      const totalStr = formatShekels(
+      const totalStr = formatShekelsHe(
         r.cart_total && Object.hasOwn(states, r.cart_total) ? states[r.cart_total]?.state : undefined
       );
 
       const parts = [];
       if (Number.isFinite(itemsNum) && itemsNum >= 0) {
-        const n = Math.trunc(itemsNum);
-        parts.push(`${n} item${n === 1 ? "" : "s"}`);
+        parts.push(`${Math.trunc(itemsNum)} פריטים`);
       }
       if (totalStr) parts.push(totalStr);
       if (parts.length) {
         text = parts.join(" · ");
       } else if (r.session_active && sess !== "on") {
-        text = "Session expired";
+        text = "החיבור פג תוקף";
       }
     }
 
@@ -1392,6 +1345,273 @@ class ShufersalScannerCard extends HTMLElement {
     }
   }
 
+  _setSearchStatus(msg) {
+    this._searchStatusEl.textContent = msg || "";
+    this._searchStatusEl.className = msg ? "search-status visible" : "search-status";
+  }
+
+  _clearSearchResults() {
+    this._searchGen++;
+    this._resultsEl.textContent = "";
+    this._setSearchStatus("");
+  }
+
+  _onSearchInput() {
+    this._cancelSearchDebounce();
+    const raw = cleanLabel(this._searchInput.value, "");
+    if (raw.length < 2) {
+      this._clearSearchResults();
+      return;
+    }
+    if (isNumericBarcode(raw)) {
+      return;
+    }
+    this._searchTimer = setTimeout(() => {
+      this._searchTimer = null;
+      this._runLiveSearch(raw);
+    }, SEARCH_DEBOUNCE_MS);
+  }
+
+  async _handleUnifiedSubmit() {
+    this._cancelSearchDebounce();
+    const raw = cleanLabel(this._searchInput.value, "");
+    if (!raw) return null;
+    if (isNumericBarcode(raw)) {
+      this._searchInput.value = "";
+      this._clearSearchResults();
+      const res = await this._handleBarcode(raw, this._defaultQuantity());
+      if (typeof this._searchInput.focus === "function") {
+        this._searchInput.focus();
+      }
+      return res;
+    }
+    return this._runLiveSearch(raw);
+  }
+
+  async _runLiveSearch(query) {
+    const q = cleanLabel(query, "");
+    if (!q || !this._hass) return [];
+    const gen = ++this._searchGen;
+    this._setSearchStatus("מחפש בשופרסל...");
+    try {
+      const entryId = this._resolveEntryId();
+      const resp = await callServiceWithResponse(this._hass, DOMAIN, "search_products", {
+        query: q,
+        limit: SEARCH_RESULT_LIMIT,
+        ...(entryId ? { entry_id: entryId } : {}),
+      });
+      if (gen !== this._searchGen || this.isConnected === false) return [];
+      const results = sortSearchResults(resp?.results);
+      if (!results.length) {
+        this._resultsEl.textContent = "";
+        this._setSearchStatus("לא נמצאו מוצרים מתאימים. נסה מילת חיפוש אחרת.");
+        return [];
+      }
+      this._setSearchStatus(`נמצאו ${results.length} מוצרים`);
+      this._renderSearchResults(results);
+      return results;
+    } catch (err) {
+      if (gen !== this._searchGen || this.isConnected === false) return [];
+      this._resultsEl.textContent = "";
+      this._setSearchStatus(`שגיאה בחיפוש: ${cleanLabel(err?.message, "שגיאה לא ידועה")}`);
+      return [];
+    }
+  }
+
+  _createProductThumb(imageUrl, altText) {
+    const box = document.createElement("div");
+    box.className = "prod-thumb";
+
+    const fallback = document.createElement("ha-icon");
+    fallback.className = "thumb-fallback";
+    fallback.setAttribute("icon", "mdi:package-variant-closed");
+
+    if (isSafeImageUrl(imageUrl)) {
+      const safeUrl = imageUrl.trim();
+      const img = document.createElement("img");
+      img.className = "thumb-img";
+      img.src = safeUrl;
+      img.setAttribute("src", safeUrl);
+      img.alt = altText;
+      img.setAttribute("alt", altText);
+      img.loading = "lazy";
+      img.setAttribute("loading", "lazy");
+      img.referrerPolicy = "no-referrer";
+      img.setAttribute("referrerpolicy", "no-referrer");
+
+      fallback.style.display = "none";
+      img.addEventListener("error", () => {
+        img.style.display = "none";
+        fallback.style.display = "inline-flex";
+      });
+      box.append(img, fallback);
+    } else {
+      box.appendChild(fallback);
+    }
+    return box;
+  }
+
+  _renderSearchResults(items) {
+    this._resultsEl.textContent = "";
+    const sorted = sortSearchResults(items);
+
+    for (const item of sorted) {
+      const code = cleanLabel(item.code || item.sku, "");
+      if (!code) continue;
+      const name = cleanLabel(item.name, code);
+      const isPrev = item.previously_ordered === true;
+      const outOfStock = item.in_stock === false;
+      const sellingMethod = item.selling_method ? String(item.selling_method).trim().toUpperCase() : "BY_UNIT";
+      const isByWeight = sellingMethod !== "BY_UNIT";
+      const unavailable = outOfStock || isByWeight;
+
+      const row = document.createElement("div");
+      row.className = `prod-row${isPrev ? " prev-ordered" : ""}${outOfStock ? " oos" : ""}`;
+
+      const thumb = this._createProductThumb(item.image_url, name);
+
+      const info = document.createElement("div");
+      info.className = "prod-info";
+
+      if (isPrev || outOfStock || isByWeight) {
+        const badges = document.createElement("div");
+        badges.className = "prod-badges";
+        if (isPrev) {
+          const bPrev = document.createElement("span");
+          bPrev.className = "badge prev-badge";
+          bPrev.textContent = "⭐ מהזמנות קודמות";
+          badges.appendChild(bPrev);
+        }
+        if (outOfStock) {
+          const bOos = document.createElement("span");
+          bOos.className = "badge oos-badge";
+          bOos.textContent = "אזל מהמלאי";
+          badges.appendChild(bOos);
+        }
+        if (isByWeight) {
+          const bWeight = document.createElement("span");
+          bWeight.className = "badge weight-badge";
+          bWeight.textContent = "לפי משקל";
+          badges.appendChild(bWeight);
+        }
+        info.appendChild(badges);
+      }
+
+      const nameEl = document.createElement("div");
+      nameEl.className = "prod-name";
+      nameEl.setAttribute("dir", "auto");
+      nameEl.textContent = name;
+      info.appendChild(nameEl);
+
+      const subParts = [];
+      if (item.brand) subParts.push(cleanLabel(item.brand));
+      if (item.unit_description) subParts.push(cleanLabel(item.unit_description));
+      if (subParts.length) {
+        const subEl = document.createElement("div");
+        subEl.className = "prod-sub";
+        subEl.setAttribute("dir", "auto");
+        subEl.textContent = subParts.join(" · ");
+        info.appendChild(subEl);
+      }
+
+      const priceStr = cleanLabel(item.price_text, "") || formatShekelsHe(item.price) || "";
+      if (priceStr) {
+        const priceEl = document.createElement("div");
+        priceEl.className = "prod-price";
+        priceEl.textContent = priceStr;
+        info.appendChild(priceEl);
+      }
+
+      const ctrl = document.createElement("div");
+      ctrl.className = "prod-ctrl";
+
+      let qty = this._defaultQuantity();
+      const stepper = document.createElement("div");
+      stepper.className = "qty-stepper";
+
+      const decBtn = document.createElement("button");
+      decBtn.type = "button";
+      decBtn.className = "qty-btn qty-dec";
+      decBtn.setAttribute("aria-label", "הפחת כמות");
+      decBtn.textContent = "-";
+      decBtn.disabled = unavailable;
+
+      const qtyVal = document.createElement("span");
+      qtyVal.className = "qty-val";
+      qtyVal.textContent = String(qty);
+
+      const incBtn = document.createElement("button");
+      incBtn.type = "button";
+      incBtn.className = "qty-btn qty-inc";
+      incBtn.setAttribute("aria-label", "הוסף כמות");
+      incBtn.textContent = "+";
+      incBtn.disabled = unavailable;
+
+      decBtn.addEventListener("click", () => {
+        if (qty > 1) {
+          qty -= 1;
+          qtyVal.textContent = String(qty);
+        }
+      });
+      incBtn.addEventListener("click", () => {
+        if (qty < 99) {
+          qty += 1;
+          qtyVal.textContent = String(qty);
+        }
+      });
+
+      stepper.append(decBtn, qtyVal, incBtn);
+
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.className = "btn primary add-btn";
+      addBtn.textContent = "+ הוסף";
+      addBtn.disabled = unavailable;
+      addBtn.addEventListener("click", () => {
+        this._addProductToCart({ ...item, code, name }, qty, addBtn);
+      });
+
+      ctrl.append(stepper, addBtn);
+      row.append(thumb, info, ctrl);
+      this._resultsEl.appendChild(row);
+    }
+  }
+
+  async _addProductToCart(item, quantity = 1, triggerBtn = null) {
+    if (!this._hass || !item) return null;
+    const code = cleanLabel(item.code || item.sku, "");
+    if (!code) return null;
+    const qty = Math.max(1, Math.min(99, Math.trunc(Number(quantity) || 1)));
+
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "מוסיף...";
+    }
+
+    try {
+      const entryId = this._resolveEntryId();
+      const resp = await callServiceWithResponse(this._hass, DOMAIN, "add_to_cart", {
+        product_code: code,
+        quantity: qty,
+        increment: true,
+        ...(entryId ? { entry_id: entryId } : {}),
+      });
+      this._playTone("cart");
+      this._showToast("נוסף לעגלה ✓");
+      this._updateSummaryPill();
+      return resp;
+    } catch (err) {
+      this._playTone("error");
+      this._showToast(`שגיאה: ${cleanLabel(err?.message, "לא ניתן להוסיף לעגלה")}`, true);
+      return null;
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = "+ הוסף";
+      }
+    }
+  }
+
   _showCameraMessage(msg) {
     this._camMsg.textContent = msg;
     this._camMsg.className = msg ? "cam-msg visible" : "cam-msg";
@@ -1405,10 +1625,10 @@ class ShufersalScannerCard extends HTMLElement {
 
     if (!media || typeof media.getUserMedia !== "function" || typeof Detector !== "function") {
       this._showCameraMessage(
-        "Live camera scanning is unavailable in this browser or non-HTTPS context. Type a barcode or use a USB/Bluetooth scanner below."
+        "סריקת מצלמה אינה זמינה בדפדפן זה או בחיבור שאינו HTTPS. ניתן לחפש מוצר או להקליד ברקוד למעלה."
       );
-      if (typeof this._barcodeInput.focus === "function") {
-        this._barcodeInput.focus();
+      if (typeof this._searchInput.focus === "function") {
+        this._searchInput.focus();
       }
       return;
     }
@@ -1443,7 +1663,7 @@ class ShufersalScannerCard extends HTMLElement {
       }
       this._cameraActive = true;
       this._camBox.className = "cam-box active";
-      this._camBtnLabel.textContent = "Stop Camera";
+      this._camBtnLabel.textContent = "עצור סריקה";
       this._camBtnIcon.setAttribute("icon", "mdi:camera-off");
       this._scheduleCameraScan();
     } catch (err) {
@@ -1451,10 +1671,10 @@ class ShufersalScannerCard extends HTMLElement {
       if (gen === this._camGen) {
         this._stopCamera();
         this._showCameraMessage(
-          `Could not start camera: ${cleanLabel(err?.message, "permission denied or unavailable")}. Use manual entry below.`
+          `לא ניתן להפעיל סריקת מצלמה: ${cleanLabel(err?.message, "אין הרשאה או מצלמה אינה זמינה")}.`
         );
-        if (typeof this._barcodeInput.focus === "function") {
-          this._barcodeInput.focus();
+        if (typeof this._searchInput.focus === "function") {
+          this._searchInput.focus();
         }
       }
     } finally {
@@ -1484,7 +1704,7 @@ class ShufersalScannerCard extends HTMLElement {
       this._camBox.className = "cam-box";
     }
     if (this._camBtnLabel) {
-      this._camBtnLabel.textContent = "Start Camera Scan";
+      this._camBtnLabel.textContent = "סריקה";
     }
     if (this._camBtnIcon) {
       this._camBtnIcon.setAttribute("icon", "mdi:camera");
@@ -1501,8 +1721,7 @@ class ShufersalScannerCard extends HTMLElement {
         if (Array.isArray(codes) && codes.length > 0) {
           const val = cleanLabel(codes[0]?.rawValue, "");
           if (val) {
-            const qty = Math.max(1, Math.min(99, Math.trunc(Number(this._qtyInput.value) || 1)));
-            await this._handleBarcode(val, qty);
+            await this._handleBarcode(val, this._defaultQuantity());
           }
         }
       } catch {
@@ -1533,7 +1752,7 @@ class ShufersalScannerCard extends HTMLElement {
     this._lastScannedCode = code;
     this._lastScannedAt = now;
     this._scanBusy = true;
-    this._submitBtn.disabled = true;
+    this._searchBtn.disabled = true;
 
     try {
       const entryId = this._resolveEntryId();
@@ -1550,13 +1769,13 @@ class ShufersalScannerCard extends HTMLElement {
         "error",
         code,
         null,
-        "Scan Failed",
-        cleanLabel(err?.message, "Could not scan barcode.")
+        "שגיאה",
+        cleanLabel(err?.message, "לא ניתן לסרוק את הברקוד.")
       );
       return null;
     } finally {
       this._scanBusy = false;
-      this._submitBtn.disabled = false;
+      this._searchBtn.disabled = false;
     }
   }
 
@@ -1571,15 +1790,15 @@ class ShufersalScannerCard extends HTMLElement {
   _renderScanResult(barcode, resp) {
     if (!resp || typeof resp !== "object") {
       this._playTone("cart");
-      this._setBanner("cart", barcode, null, "Scan Submitted", "Barcode sent to Shufersal.");
+      this._setBanner("cart", barcode, null, "נוסף לעגלת שופרסל", "הברקוד נשלח לשופרסל.");
       return;
     }
 
     const status = String(resp.status || "");
     const dest = String(resp.destination || "");
     const name = cleanLabel(resp.product_name, cleanLabel(resp.barcode, barcode));
-    const priceStr = formatShekels(resp.price);
-    const msg = cleanLabel(resp.message, cleanLabel(resp.message_he, ""));
+    const priceStr = formatShekelsHe(resp.price);
+    const msg = cleanLabel(resp.message_he, cleanLabel(resp.message, ""));
 
     const isError = status === "error" || status === "failed_fallback" || dest === "none";
     const isBoth = dest === "both" || status === "added_to_both";
@@ -1592,15 +1811,13 @@ class ShufersalScannerCard extends HTMLElement {
 
     if (isError) {
       this._playTone("error");
-      const errBadge =
-        status === "failed_fallback" || dest === "none" ? "Failed to Save" : "Scan Failed";
-      this._setBanner("error", name, priceStr, errBadge, msg || "Unexpected error.");
+      this._setBanner("error", name, priceStr, "שגיאה", msg || "שגיאה לא צפויה.");
       return;
     }
 
     if (isCart) {
       this._playTone("cart");
-      const cartBadge = isBoth ? "Added to Cart & List" : "Added to Shufersal Cart";
+      const cartBadge = isBoth ? "נוסף לעגלה ולרשימה" : "נוסף לעגלת שופרסל";
       this._setBanner("cart", name, priceStr, cartBadge, msg);
       if (this._pendingUnknownBarcode === barcode) {
         this._hideLearnBox();
@@ -1609,7 +1826,7 @@ class ShufersalScannerCard extends HTMLElement {
     }
 
     this._playTone("fallback");
-    this._setBanner("fallback", name, priceStr, "Saved to Shopping List", msg);
+    this._setBanner("fallback", name, priceStr, "נשמר לרשימת הקניות", msg);
 
     if (status === "fallback_unknown" || status === "unknown_added_to_shopping_list") {
       this._showLearnBox(cleanLabel(resp.barcode, barcode), Array.isArray(resp.candidates) ? resp.candidates : []);
@@ -1618,13 +1835,13 @@ class ShufersalScannerCard extends HTMLElement {
 
   _showLearnBox(barcode, candidates = []) {
     this._pendingUnknownBarcode = barcode;
-    this._learnTitle.textContent = `Unknown barcode ${barcode} — Search & Remember`;
+    this._learnTitle.textContent = `ברקוד לא מוכר ${barcode} — חיפוש ושמירה`;
     this._learnBox.className = "learn-box visible";
-    this._searchInput.value = "";
+    this._learnInput.value = "";
     this._learnStatus.textContent = candidates.length
-      ? "Tap a matching Shufersal product to remember this barcode and add to cart:"
-      : "Search Shufersal Online to link this barcode for future scans:";
-    this._renderSearchCandidates(candidates);
+      ? "בחר מוצר מתאים לשיוך הברקוד והוספה לעגלה:"
+      : "חפש מוצר בשופרסל כדי לשמור את הברקוד לסריקות הבאות:";
+    this._renderLearnCandidates(candidates);
   }
 
   _hideLearnBox() {
@@ -1634,66 +1851,73 @@ class ShufersalScannerCard extends HTMLElement {
     this._learnStatus.textContent = "";
   }
 
-  async _runProductSearch(query) {
+  async _runLearnSearch(query) {
     if (!query) return;
-    this._searchBtn.disabled = true;
-    this._learnStatus.textContent = "Searching Shufersal catalog...";
+    this._learnBtn.disabled = true;
+    this._learnStatus.textContent = "מחפש בקטלוג שופרסל...";
     this._learnResults.textContent = "";
     try {
       const entryId = this._resolveEntryId();
       const resp = await callServiceWithResponse(this._hass, DOMAIN, "search_products", {
         query,
-        limit: 6,
+        limit: SEARCH_RESULT_LIMIT,
         ...(entryId ? { entry_id: entryId } : {}),
       });
-      const results = Array.isArray(resp?.results) ? resp.results : [];
+      const results = sortSearchResults(resp?.results);
       if (!results.length) {
-        this._learnStatus.textContent = "No matching Shufersal products found. Try another keyword.";
+        this._learnStatus.textContent = "לא נמצאו מוצרים מתאימים. נסה מילת חיפוש אחרת.";
         return;
       }
-      this._learnStatus.textContent = "Tap a product to remember this barcode and add it to your cart:";
-      this._renderSearchCandidates(results);
+      this._learnStatus.textContent = "בחר מוצר לשיוך הברקוד והוספה לעגלה:";
+      this._renderLearnCandidates(results);
     } catch (err) {
-      this._learnStatus.textContent = `Search failed: ${cleanLabel(err?.message, "unknown error")}`;
+      this._learnStatus.textContent = `שגיאה בחיפוש: ${cleanLabel(err?.message, "שגיאה לא ידועה")}`;
     } finally {
-      this._searchBtn.disabled = false;
+      this._learnBtn.disabled = false;
     }
   }
 
-  _renderSearchCandidates(items) {
+  _renderLearnCandidates(items) {
     this._learnResults.textContent = "";
-    for (const item of items) {
-      if (!item || typeof item !== "object") continue;
+    for (const item of sortSearchResults(items)) {
       const code = cleanLabel(item.code || item.sku, "");
-      const name = cleanLabel(item.name, code || "Product");
+      const name = cleanLabel(item.name, code || "מוצר");
       if (!code) continue;
 
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "res-item";
+      btn.className = "learn-item";
+
+      const thumb = this._createProductThumb(item.image_url, name);
 
       const meta = document.createElement("div");
-      meta.className = "res-meta";
+      meta.className = "prod-info";
+      if (item.previously_ordered === true) {
+        const bPrev = document.createElement("span");
+        bPrev.className = "badge prev-badge";
+        bPrev.textContent = "⭐ מהזמנות קודמות";
+        meta.appendChild(bPrev);
+      }
       const nm = document.createElement("span");
-      nm.className = "res-name";
+      nm.className = "prod-name";
       nm.setAttribute("dir", "auto");
       nm.textContent = name;
 
       const subParts = [];
       if (item.brand) subParts.push(cleanLabel(item.brand));
       if (item.unit_description) subParts.push(cleanLabel(item.unit_description));
-      if (item.in_stock === false) subParts.push("Out of stock");
+      if (item.in_stock === false) subParts.push("אזל מהמלאי");
       const sub = document.createElement("span");
-      sub.className = "res-sub";
+      sub.className = "prod-sub";
       sub.setAttribute("dir", "auto");
       sub.textContent = subParts.join(" · ");
       meta.append(nm, sub);
 
       const price = document.createElement("span");
-      price.className = "res-price";
-      price.textContent = cleanLabel(item.price_text, "") || formatShekels(item.price) || "";
+      price.className = "prod-price";
+      price.textContent = cleanLabel(item.price_text, "") || formatShekelsHe(item.price) || "";
 
-      btn.append(meta, price);
+      btn.append(thumb, meta, price);
       btn.addEventListener("click", () => this._learnAndAdd(code, name));
       this._learnResults.appendChild(btn);
     }
@@ -1702,7 +1926,7 @@ class ShufersalScannerCard extends HTMLElement {
   async _learnAndAdd(productCode, productName) {
     const barcode = this._pendingUnknownBarcode;
     if (!barcode) return;
-    this._learnStatus.textContent = `Saving mapping for ${productName}...`;
+    this._learnStatus.textContent = `שומר שיוך עבור ${productName}...`;
     try {
       const entryId = this._resolveEntryId();
       await callServiceWithResponse(this._hass, DOMAIN, "learn_barcode", {
@@ -1711,36 +1935,17 @@ class ShufersalScannerCard extends HTMLElement {
         product_name: productName,
         ...(entryId ? { entry_id: entryId } : {}),
       });
-      const qty = Math.max(1, Math.min(99, Math.trunc(Number(this._qtyInput.value) || 1)));
       this._hideLearnBox();
-      await this._handleBarcode(barcode, qty, { bypassCooldown: true });
+      await this._handleBarcode(barcode, this._defaultQuantity(), { bypassCooldown: true });
     } catch (err) {
       this._playTone("error");
-      this._learnStatus.textContent = `Could not save barcode: ${cleanLabel(err?.message, "unknown error")}`;
+      this._learnStatus.textContent = `לא ניתן לשמור ברקוד: ${cleanLabel(err?.message, "שגיאה לא ידועה")}`;
     }
   }
 
-  async _runSyncShoppingList() {
-    if (!this._hass) return;
-    this._syncBtn.disabled = true;
-    this._showToast("Syncing Home Shopping List to Shufersal Cart...");
-    try {
-      const entryId = this._resolveEntryId();
-      const resp = await callServiceWithResponse(this._hass, DOMAIN, "sync_shopping_list", {
-        ...(entryId ? { entry_id: entryId } : {}),
-      });
-      this._showToast(formatSyncSummary(resp));
-    } catch (err) {
-      this._playTone("error");
-      this._showToast(`Sync failed: ${cleanLabel(err?.message, "unknown error")}`);
-    } finally {
-      this._syncBtn.disabled = false;
-    }
-  }
-
-  _showToast(msg) {
+  _showToast(msg, isError = false) {
     this._toast.textContent = msg;
-    this._toast.className = msg ? "toast visible" : "toast";
+    this._toast.className = msg ? `toast visible${isError ? " error" : ""}` : "toast";
   }
 }
 
@@ -1749,7 +1954,7 @@ class ShufersalDashboardStrategy extends HTMLElement {
   static registryDependencies = ["entities", "devices"];
 
   static shouldRegenerate(_config, oldHass, newHass) {
-    return shouldRegenerateStrategy(oldHass, newHass, true);
+    return shouldRegenerateStrategy(oldHass, newHass);
   }
 
   static getCreateSuggestions() {
@@ -1773,15 +1978,12 @@ class ShufersalDashboardStrategy extends HTMLElement {
     }
     const caps = detectCapabilities(hass);
     const used = new Set();
-    const views = accounts.map((acct, idx) => {
-      const shoppingList = findShoppingListEntity(config, hass, acct.roles.shufersal_cart);
-      return {
-        title: accounts.length === 1 ? "Shufersal Shopping" : acct.name,
-        path: uniqueDashboardViewPath(acct.name, idx, accounts.length, used),
-        icon: "mdi:cart-outline",
-        ...buildAccountViewBody(acct, shoppingList, caps),
-      };
-    });
+    const views = accounts.map((acct, idx) => ({
+      title: accounts.length === 1 ? "Shufersal Shopping" : acct.name,
+      path: uniqueDashboardViewPath(acct.name, idx, accounts.length, used),
+      icon: "mdi:cart-outline",
+      ...buildAccountViewBody(acct, caps),
+    }));
     return { title: cleanLabel(config?.title, "Shufersal Shopping"), views };
   }
 }
@@ -1790,18 +1992,14 @@ class ShufersalViewStrategy extends HTMLElement {
   static registryDependencies = ["entities", "devices"];
 
   static shouldRegenerate(_config, oldHass, newHass) {
-    return shouldRegenerateStrategy(oldHass, newHass, true);
+    return shouldRegenerateStrategy(oldHass, newHass);
   }
 
   static async generate(config, hass) {
     const accounts = discoverAccountsCached(hass);
     const acct = selectAccount(accounts, config?.device_id);
     const body = acct
-      ? buildAccountViewBody(
-          acct,
-          findShoppingListEntity(config, hass, acct.roles.shufersal_cart),
-          detectCapabilities(hass)
-        )
+      ? buildAccountViewBody(acct, detectCapabilities(hass))
       : buildEmptyViewBody();
 
     const out = { ...body };
@@ -1822,7 +2020,7 @@ class ShufersalSectionStrategy extends HTMLElement {
   static registryDependencies = ["entities", "devices"];
 
   static shouldRegenerate(_config, oldHass, newHass) {
-    return shouldRegenerateStrategy(oldHass, newHass, false);
+    return shouldRegenerateStrategy(oldHass, newHass);
   }
 
   static getStubConfig(hass) {
@@ -2142,9 +2340,9 @@ function registerAll() {
   if (!window.customCards.some((c) => c.type === "shufersal-scanner-card")) {
     window.customCards.push({
       type: "shufersal-scanner-card",
-      name: "Shufersal Barcode Scanner",
+      name: "Shufersal Search & Barcode Scanner",
       description:
-        "Scan barcodes via live camera or USB/Bluetooth scanner directly into your Shufersal Online cart with offline shopping-list fallback.",
+        "Hebrew RTL live Shufersal product search with images, previous-order priority, and live camera/HID barcode scanning directly into your cart.",
       preview: true,
       documentationURL: DOCS_URL,
     });
@@ -2157,7 +2355,7 @@ function registerAll() {
       strategyType: "dashboard",
       name: "Shufersal Shopping",
       description:
-        "Auto-generated Shufersal Online shopping dashboard with live barcode scanner, cart, home shopping list sync, and delivery tracking.",
+        "Auto-generated Shufersal Online shopping dashboard with live Hebrew product search, barcode scanner, live cart, and delivery tracking.",
       documentationURL: DOCS_URL,
     },
     {
@@ -2165,7 +2363,7 @@ function registerAll() {
       strategyType: "section",
       name: "Shufersal Shopping",
       description:
-        "Compact barcode scanner and Shufersal cart summary section for any dashboard view.",
+        "Compact search, barcode scanner, and Shufersal cart summary section for any dashboard view.",
       documentationURL: DOCS_URL,
     },
   ];
@@ -2193,9 +2391,12 @@ if (typeof window !== "undefined" && typeof customElements !== "undefined") {
 }
 
 export {
+  DEFAULT_SCANNER_TITLE,
   DOCS_URL,
   DOMAIN,
   SCAN_COOLDOWN_MS,
+  SEARCH_DEBOUNCE_MS,
+  SEARCH_RESULT_LIMIT,
   SHUFERSAL_CART_URL,
   ShufersalDashboardStrategy,
   ShufersalScannerCard,
@@ -2208,12 +2409,14 @@ export {
   detectCapabilities,
   discoverAccounts,
   discoverAccountsCached,
-  findShoppingListEntity,
   formatShekels,
-  formatSyncSummary,
+  formatShekelsHe,
   haAtLeast,
   inferRole,
+  isNumericBarcode,
+  isSafeImageUrl,
   isSafeNavPath,
   isValidEntityId,
   shouldRegenerateStrategy,
+  sortSearchResults,
 };
