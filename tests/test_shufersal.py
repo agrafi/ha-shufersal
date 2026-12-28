@@ -1506,6 +1506,9 @@ class TestShufersalApiClient(unittest.IsolatedAsyncioTestCase):
                     "/online/he/cart/load",
                     "/online/he/cart/update",
                     "/online/he/cart/load",
+                    "/online/he/A",
+                    "/online/he/cart/update",
+                    "/online/he/cart/load",
                 ],
             )
         finally:
@@ -2555,8 +2558,8 @@ class TestMetadataAndBlueprints(unittest.TestCase):
     def test_manifest_and_hacs_json(self) -> None:
         manifest = json.loads((INTEGRATION_DIR / "manifest.json").read_text("utf-8"))
         self.assertEqual(manifest["domain"], "shufersal")
-        self.assertEqual(manifest["version"], "1.2.0")
-        self.assertEqual(VERSION, "1.2.0")
+        self.assertEqual(manifest["version"], "1.2.1")
+        self.assertEqual(VERSION, "1.2.1")
         self.assertEqual(manifest["requirements"], [])
         self.assertTrue(manifest["config_flow"])
         # Hassfest key ordering: domain, name, then alphabetical

@@ -775,10 +775,14 @@ class ShufersalApiClient:
             token = self._get_csrf_token() or ""
 
         for attempt in range(2):
-            req_headers = {"X-Requested-With": "XMLHttpRequest"}
+            req_headers = {
+                "X-Requested-With": "XMLHttpRequest",
+                "Origin": self._base_url,
+                "Referer": self._endpoint("/A"),
+            }
             if headers:
                 req_headers.update(headers)
-            if token:
+            if token and form_builder is None:
                 req_headers["csrftoken"] = token
 
             form_data = form_builder(token) if form_builder is not None else None
@@ -801,12 +805,18 @@ class ShufersalApiClient:
         raise ShufersalApiError("POST failed after CSRF refresh")
 
     async def _refresh_csrf_token(self) -> None:
-        """Perform a single lightweight GET to refresh the `XSRF-TOKEN` cookie."""
+        """Refresh CSRF token from `XSRF-TOKEN` cookie and `<meta name="_csrf">` on `/A`."""
         await self._request(
             "GET",
             self._endpoint("/timeSlot/preselection/getSelectedTimeslot"),
             headers={"Accept": "application/json, text/plain, */*"},
         )
+        if not self._get_csrf_token():
+            await self._request(
+                "GET",
+                self._endpoint("/A"),
+                headers={"Accept": "text/html, */*"},
+            )
 
     async def async_check_signed_in(self) -> bool:
         """Probe `/checkout/address/list` to verify an active session.
@@ -1063,8 +1073,8 @@ class ShufersalApiClient:
         status, _final_url, body = await self._post_with_csrf_retry(
             url,
             headers={
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Accept": "text/html, */*",
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "Accept": "*/*",
             },
             form_builder=_build_form,
         )
@@ -1083,6 +1093,44 @@ class ShufersalApiClient:
         updated_match = next(
             (line for line in updated_lines if line.product_code == product_code), None
         )
+        verified = (
+            updated_match is None
+            if target_qty <= 0
+            else (updated_match is not None and updated_match.quantity == target_qty)
+        )
+        if not verified:
+            # Refresh `<meta name="_csrf">` from `/A` and retry once (form POSTs on Hybris
+            # can silently return 200 without mutating if CSRFToken was stale).
+            await self._request(
+                "GET",
+                self._endpoint("/A"),
+                headers={"Accept": "text/html, */*"},
+            )
+            fresh_token = self._csrf_token or self._get_csrf_token() or ""
+            retry_status, _retry_url, retry_body = await self._request(
+                "POST",
+                url,
+                headers={
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Origin": self._base_url,
+                    "Referer": self._endpoint("/A"),
+                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                    "Accept": "*/*",
+                },
+                data=_build_form(fresh_token),
+            )
+            if retry_status == 200:
+                updated_lines = parse_cart_lines(retry_body)
+                if not updated_lines and (
+                    target_qty > 0
+                    or len(current_lines) > 1
+                    or not _looks_like_cart_html(retry_body)
+                ):
+                    updated_lines = await self.async_get_cart_lines()
+                updated_match = next(
+                    (line for line in updated_lines if line.product_code == product_code),
+                    None,
+                )
         if target_qty <= 0:
             if updated_match is not None:
                 raise ShufersalApiError(
