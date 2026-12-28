@@ -694,6 +694,9 @@ test("Hebrew RTL live search renders product images (https only + onerror fallba
 
     audioBeeps.length = 0;
     addBtn.dispatchEvent(new Event("click"));
+    // Immediate 0ms feedback: disabled + "מוסיף..."
+    assert.equal(addBtn.disabled, true);
+    assert.equal(addBtn.textContent, "מוסיף...");
     await new Promise((r) => setTimeout(r, 10));
 
     const addCall = wsCalls.find((c) => c.service === "add_to_cart");
@@ -707,7 +710,8 @@ test("Hebrew RTL live search renders product images (https only + onerror fallba
     assert.deepEqual(audioBeeps, [880]);
     assert.equal(card._toast.textContent, "נוסף לעגלה ✓");
     assert.equal(addBtn.disabled, false);
-    assert.equal(addBtn.textContent, "+ הוסף");
+    assert.equal(addBtn.textContent, "נוסף ✓");
+    assert.match(addBtn.className, /\badded-ok\b/);
 
     // Pressing Enter / submitting form immediately cancels pending debounce (no duplicate call)
     wsCalls.length = 0;
@@ -1345,11 +1349,13 @@ test("ShufersalCartCard renders compact RTL rows, attribution, safe https produc
   // Row 3: No attribution line when added_by missing
   assert.equal(walkTree(noAttrRow, (n) => n.className.includes("cart-attr")).length, 0);
 
-  // Quantity '+' button on Milk (qty 2 -> 3) calls add_to_cart with increment: false
+  // Quantity '+' button on Milk (qty 2 -> 3) updates immediately in 0ms and debounces add_to_cart with increment: false
   wsCalls.length = 0;
   const milkInc = walkTree(milkRow, (n) => n.className.includes("cart-qty-inc"))[0];
   milkInc.dispatchEvent(new Event("click"));
-  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(walkTree(card._listEl.children[0], (n) => n.className.includes("cart-qty-val"))[0].textContent, "3");
+  assert.equal(wsCalls.length, 0);
+  await new Promise((r) => setTimeout(r, mod.CART_QTY_DEBOUNCE_MS + 40));
   assert.equal(wsCalls.length, 1);
   assert.equal(wsCalls[0].service, "add_to_cart");
   assert.deepEqual(wsCalls[0].service_data, {
@@ -1359,11 +1365,12 @@ test("ShufersalCartCard renders compact RTL rows, attribution, safe https produc
     entry_id: "entry_cart_main",
   });
 
-  // Quantity '-' button on Milk (qty 2 -> 1) calls add_to_cart with increment: false
+  // Quantity '-' button on Milk (optimistic 3 -> 2 -> 1) debounces single add_to_cart(quantity: 1, increment: false)
   wsCalls.length = 0;
-  const milkDec = walkTree(milkRow, (n) => n.className.includes("cart-qty-dec"))[0];
-  milkDec.dispatchEvent(new Event("click"));
-  await new Promise((r) => setTimeout(r, 10));
+  walkTree(card._listEl.children[0], (n) => n.className.includes("cart-qty-dec"))[0].dispatchEvent(new Event("click"));
+  walkTree(card._listEl.children[0], (n) => n.className.includes("cart-qty-dec"))[0].dispatchEvent(new Event("click"));
+  assert.equal(walkTree(card._listEl.children[0], (n) => n.className.includes("cart-qty-val"))[0].textContent, "1");
+  await new Promise((r) => setTimeout(r, mod.CART_QTY_DEBOUNCE_MS + 40));
   assert.equal(wsCalls.length, 1);
   assert.equal(wsCalls[0].service, "add_to_cart");
   assert.deepEqual(wsCalls[0].service_data, {
@@ -1373,11 +1380,13 @@ test("ShufersalCartCard renders compact RTL rows, attribution, safe https produc
     entry_id: "entry_cart_main",
   });
 
-  // Quantity '-' button on Bread (qty 1) calls remove_from_cart
+  // Quantity '-' button on Bread (qty 1 -> 0) marks removing in 0ms and calls remove_from_cart after debounce
   wsCalls.length = 0;
-  const breadDec = walkTree(breadRow, (n) => n.className.includes("cart-qty-dec"))[0];
+  const breadDec = walkTree(card._listEl.children[1], (n) => n.className.includes("cart-qty-dec"))[0];
   breadDec.dispatchEvent(new Event("click"));
-  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(card._removing.has("P_BREAD"), true);
+  assert.match(card._listEl.children[1].className, /\bremoving\b/);
+  await new Promise((r) => setTimeout(r, mod.CART_QTY_DEBOUNCE_MS + 40));
   assert.equal(wsCalls.length, 1);
   assert.equal(wsCalls[0].service, "remove_from_cart");
   assert.deepEqual(wsCalls[0].service_data, {
@@ -1385,11 +1394,17 @@ test("ShufersalCartCard renders compact RTL rows, attribution, safe https produc
     entry_id: "entry_cart_main",
   });
 
-  // Single-item delete button ('✕') calls remove_from_cart
+  // Single-item delete button ('✕') marks removing in 0ms and immediately calls remove_from_cart
   wsCalls.length = 0;
-  const tomatoDel = walkTree(tomatoRow, (n) => n.className.includes("cart-del-btn"))[0];
+  const tomatoDel = walkTree(card._listEl.children[2], (n) => n.className.includes("cart-del-btn"))[0];
   assert.equal(tomatoDel.textContent, "✕");
   tomatoDel.dispatchEvent(new Event("click"));
+  assert.equal(card._removing.has("P_TOMATO"), true);
+  assert.match(card._listEl.children[2].className, /\bremoving\b/);
+  assert.equal(
+    walkTree(card._listEl.children[2], (n) => n.className.includes("cart-removing-badge"))[0].textContent,
+    "מוחק..."
+  );
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(wsCalls.length, 1);
   assert.equal(wsCalls[0].service, "remove_from_cart");
@@ -1398,10 +1413,13 @@ test("ShufersalCartCard renders compact RTL rows, attribution, safe https produc
     entry_id: "entry_cart_main",
   });
 
+  // Refresh state with fresh lines so Milk & Bread are active again for multi-select bulk delete
+  card.hass = makeCartHass(lines);
+
   // Checkbox multi-select + "מחק מסומנים (2)" calls remove_from_cart and clears selection
   wsCalls.length = 0;
-  const milkCb = walkTree(milkRow, (n) => n.className.includes("cart-check"))[0];
-  const breadCb = walkTree(breadRow, (n) => n.className.includes("cart-check"))[0];
+  const milkCb = walkTree(card._listEl.children[0], (n) => n.className.includes("cart-check"))[0];
+  const breadCb = walkTree(card._listEl.children[1], (n) => n.className.includes("cart-check"))[0];
 
   milkCb.checked = true;
   milkCb.dispatchEvent(new Event("change"));
@@ -1413,6 +1431,11 @@ test("ShufersalCartCard renders compact RTL rows, attribution, safe https produc
   assert.equal(card._bulkDeleteBtn.textContent, "מחק מסומנים (2)");
 
   card._bulkDeleteBtn.dispatchEvent(new Event("click"));
+  // Immediate 0ms removing feedback on both rows
+  assert.equal(card._removing.has("P_MILK"), true);
+  assert.equal(card._removing.has("P_BREAD"), true);
+  assert.match(card._listEl.children[0].className, /\bremoving\b/);
+  assert.match(card._listEl.children[1].className, /\bremoving\b/);
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(wsCalls.length, 1);
   assert.equal(wsCalls[0].service, "remove_from_cart");
@@ -1424,4 +1447,242 @@ test("ShufersalCartCard renders compact RTL rows, attribution, safe https produc
   assert.equal(card._bulkDeleteBtn.className.includes("visible"), false);
   assert.equal(milkCb.checked, false);
   assert.equal(breadCb.checked, false);
+  card.disconnectedCallback();
+});
+
+test("ShufersalCartCard optimistic UI: rapid '+' clicks coalesce into one debounced call, in-flight pending spinner stays tappable, '✕' marks removing & rolls back with error toast on rejection, and disconnectedCallback cleans timers", async () => {
+  const wsCalls = [];
+  let pendingResolve = null;
+  let pendingReject = null;
+  let mode = "defer";
+
+  const baseLines = [
+    {
+      code: "P_MILK",
+      name: "חלב תנובה 3%",
+      quantity: 1,
+      selling_method: "BY_UNIT",
+      line_total: 7.11,
+      product_url: "https://www.shufersal.co.il/online/he/p/P_MILK",
+      image_url: "",
+    },
+    {
+      code: "P_BREAD",
+      name: "לחם אחיד",
+      quantity: 2,
+      selling_method: "BY_UNIT",
+      line_total: 13.0,
+      product_url: "https://www.shufersal.co.il/online/he/p/P_BREAD",
+      image_url: "",
+    },
+  ];
+
+  const makeHass = (lines = baseLines) =>
+    makeSampleHass(
+      {
+        "sensor.shufersal_cart_items": {
+          state: String(lines.length),
+          attributes: { lines },
+        },
+      },
+      {
+        devices: {
+          dev_shufersal_1: {
+            id: "dev_shufersal_1",
+            name: "Shufersal Home",
+            primary_config_entry: "entry_opt",
+          },
+        },
+        callWS: (msg) => {
+          wsCalls.push(msg);
+          if (mode === "defer") {
+            return new Promise((resolve, reject) => {
+              pendingResolve = resolve;
+              pendingReject = reject;
+            });
+          }
+          if (mode === "reject") {
+            return Promise.reject(new Error("Server unavailable"));
+          }
+          return Promise.resolve({ response: { ok: true } });
+        },
+      }
+    );
+
+  const card = document.createElement("shufersal-cart-card");
+  card.setConfig({});
+  card.hass = makeHass();
+
+  // Verify tactile press feedback & pending styles exist in card stylesheet
+  const cartStyle = walkTree(card.shadowRoot, (n) => n.tagName === "STYLE")[0];
+  assert.match(cartStyle.textContent, /:active:not\(\[disabled\]\)\{transform:scale\(0\.92\)\}/);
+  assert.match(cartStyle.textContent, /\.row\.pending\{/);
+  assert.match(cartStyle.textContent, /\.cart-spinner\{/);
+
+  // 1. Clicking '+' three times rapidly updates displayed qty immediately (1 -> 2 -> 3 -> 4) in 0ms
+  const getQtyText = (idx) =>
+    walkTree(card._listEl.children[idx], (n) => n.className.includes("cart-qty-val"))[0].textContent;
+  assert.equal(getQtyText(0), "1");
+
+  walkTree(card._listEl.children[0], (n) => n.className.includes("cart-qty-inc"))[0].dispatchEvent(new Event("click"));
+  assert.equal(getQtyText(0), "2");
+  walkTree(card._listEl.children[0], (n) => n.className.includes("cart-qty-inc"))[0].dispatchEvent(new Event("click"));
+  assert.equal(getQtyText(0), "3");
+  walkTree(card._listEl.children[0], (n) => n.className.includes("cart-qty-inc"))[0].dispatchEvent(new Event("click"));
+  assert.equal(getQtyText(0), "4");
+
+  assert.equal(card._optimisticQty.get("P_MILK"), 4);
+  assert.equal(card._pendingTimers.size, 1);
+  assert.equal(wsCalls.length, 0);
+
+  // After 350ms debounce, exactly ONE service call fires with quantity: 4, increment: false
+  await new Promise((r) => setTimeout(r, mod.CART_QTY_DEBOUNCE_MS + 40));
+  assert.equal(wsCalls.length, 1);
+  assert.equal(wsCalls[0].service, "add_to_cart");
+  assert.deepEqual(wsCalls[0].service_data, {
+    product_code: "P_MILK",
+    quantity: 4,
+    increment: false,
+    entry_id: "entry_opt",
+  });
+
+  // While in-flight: row has .row.pending + spinner, and +/- buttons remain enabled
+  assert.equal(card._inFlight.has("P_MILK"), true);
+  assert.match(card._listEl.children[0].className, /\brow\b/);
+  assert.match(card._listEl.children[0].className, /\bpending\b/);
+  assert.equal(walkTree(card._listEl.children[0], (n) => n.className.includes("cart-spinner")).length, 1);
+  assert.equal(walkTree(card._listEl.children[0], (n) => n.className.includes("cart-qty-inc"))[0].disabled, false);
+  assert.equal(walkTree(card._listEl.children[0], (n) => n.className.includes("cart-qty-dec"))[0].disabled, false);
+
+  // Resolve in-flight call -> _inFlight cleared, spinner removed
+  pendingResolve({ response: { ok: true } });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(card._inFlight.has("P_MILK"), false);
+  assert.equal(card._listEl.children[0].className.includes("pending"), false);
+  assert.equal(walkTree(card._listEl.children[0], (n) => n.className.includes("cart-spinner")).length, 0);
+
+  // When server catches up with qty 4, _optimisticQty clears cleanly
+  card.hass = makeHass([{ ...baseLines[0], quantity: 4 }, baseLines[1]]);
+  assert.equal(card._optimisticQty.has("P_MILK"), false);
+  assert.equal(getQtyText(0), "4");
+
+  // 2. Quantity update failure rolls back to real server qty and shows red Hebrew error toast
+  wsCalls.length = 0;
+  mode = "reject";
+  walkTree(card._listEl.children[0], (n) => n.className.includes("cart-qty-inc"))[0].dispatchEvent(new Event("click"));
+  assert.equal(getQtyText(0), "5");
+  await new Promise((r) => setTimeout(r, mod.CART_QTY_DEBOUNCE_MS + 40));
+  assert.equal(card._optimisticQty.has("P_MILK"), false);
+  assert.equal(card._inFlight.has("P_MILK"), false);
+  assert.equal(getQtyText(0), "4");
+  assert.match(card._statusEl.className, /\bvisible\b/);
+  assert.match(card._statusEl.textContent, /שגיאה בעדכון כמות/);
+
+  // 3. Clicking '✕' immediately marks the row as removing in 0ms, and rolls back with error toast on rejection
+  wsCalls.length = 0;
+  mode = "defer";
+  const breadDel = walkTree(card._listEl.children[1], (n) => n.className.includes("cart-del-btn"))[0];
+  breadDel.dispatchEvent(new Event("click"));
+
+  // Immediately (0ms): marked removing with faded class & "מוחק..." badge
+  assert.equal(card._removing.has("P_BREAD"), true);
+  assert.match(card._listEl.children[1].className, /\bremoving\b/);
+  const remBadges = walkTree(card._listEl.children[1], (n) => n.className.includes("cart-removing-badge"));
+  assert.equal(remBadges.length, 1);
+  assert.equal(remBadges[0].textContent, "מוחק...");
+  assert.equal(wsCalls.length, 1);
+  assert.equal(wsCalls[0].service, "remove_from_cart");
+
+  // Reject remove_from_cart -> rolls back removing state & shows red Hebrew error toast
+  pendingReject(new Error("Cart locked"));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(card._removing.has("P_BREAD"), false);
+  assert.equal(card._inFlight.has("P_BREAD"), false);
+  assert.equal(card._listEl.children[1].className.includes("removing"), false);
+  assert.equal(walkTree(card._listEl.children[1], (n) => n.className.includes("cart-removing-badge")).length, 0);
+  assert.match(card._statusEl.className, /\bvisible\b/);
+  assert.match(card._statusEl.textContent, /שגיאה במחיקה מהעגלה.*Cart locked/);
+
+  // 4. disconnectedCallback() clears pending debounce timers so no service call fires after disconnect
+  wsCalls.length = 0;
+  mode = "resolve";
+  walkTree(card._listEl.children[1], (n) => n.className.includes("cart-qty-inc"))[0].dispatchEvent(new Event("click"));
+  assert.equal(card._pendingTimers.size, 1);
+  card.disconnectedCallback();
+  assert.equal(card._pendingTimers.size, 0);
+  await new Promise((r) => setTimeout(r, mod.CART_QTY_DEBOUNCE_MS + 40));
+  assert.equal(wsCalls.length, 0);
+});
+
+test("ShufersalScannerCard '+ הוסף' instant button feedback transitions 'מוסיף...' -> 'נוסף ✓' (1.2s) -> '+ הוסף', and reverts on error", async () => {
+  let shouldReject = false;
+  let resolveAdd = null;
+  const hass = makeSampleHass({}, {
+    callWS: (msg) => {
+      if (msg.service === "search_products") {
+        return Promise.resolve({
+          response: {
+            query: "חלב",
+            results: [
+              {
+                code: "P_1",
+                name: "חלב תנובה 3%",
+                in_stock: true,
+                selling_method: "BY_UNIT",
+                price: 7.11,
+              },
+            ],
+          },
+        });
+      }
+      if (msg.service === "add_to_cart") {
+        if (shouldReject) return Promise.reject(new Error("Out of stock"));
+        return new Promise((resolve) => {
+          resolveAdd = resolve;
+        });
+      }
+      return Promise.resolve({ response: {} });
+    },
+  });
+
+  const card = document.createElement("shufersal-scanner-card");
+  card.setConfig({});
+  card.hass = hass;
+
+  const scannerStyle = walkTree(card.shadowRoot, (n) => n.tagName === "STYLE")[0];
+  assert.match(scannerStyle.textContent, /:active:not\(\[disabled\]\)\{transform:scale\(0\.92\)\}/);
+
+  await card._runLiveSearch("חלב");
+  const addBtn = walkTree(card._resultsEl.children[0], (n) => n.className.includes("add-btn"))[0];
+  assert.equal(addBtn.textContent, "+ הוסף");
+
+  // Click -> immediate 0ms disabled + "מוסיף..."
+  addBtn.dispatchEvent(new Event("click"));
+  assert.equal(addBtn.disabled, true);
+  assert.equal(addBtn.textContent, "מוסיף...");
+
+  // Resolve -> green highlight "נוסף ✓"
+  resolveAdd({ response: { status: "added" } });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(addBtn.disabled, false);
+  assert.equal(addBtn.textContent, "נוסף ✓");
+  assert.match(addBtn.className, /\badded-ok\b/);
+
+  // Reverts back to "+ הוסף" after 1.2s
+  await new Promise((r) => setTimeout(r, mod.ADD_BTN_SUCCESS_MS + 40));
+  assert.equal(addBtn.textContent, "+ הוסף");
+  assert.equal(addBtn.className.includes("added-ok"), false);
+
+  // Error -> immediately reverts to "+ הוסף" & enabled
+  shouldReject = true;
+  addBtn.dispatchEvent(new Event("click"));
+  assert.equal(addBtn.disabled, true);
+  assert.equal(addBtn.textContent, "מוסיף...");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(addBtn.disabled, false);
+  assert.equal(addBtn.textContent, "+ הוסף");
+  assert.equal(addBtn.className.includes("added-ok"), false);
+  assert.match(card._toast.className, /\berror\b/);
+
+  card.disconnectedCallback();
 });

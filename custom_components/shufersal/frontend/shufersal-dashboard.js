@@ -1,6 +1,6 @@
 /**
  * Shufersal Online — Built-in Home Assistant Search & Barcode Scanner Card,
- * Compact RTL Live Cart Card, Dashboard Strategies & Status Badge (v1.2.0).
+ * Compact RTL Live Cart Card, Dashboard Strategies & Status Badge (v1.2.2).
  *
  * Provides:
  *  - Custom card         `custom:shufersal-scanner-card` (Hebrew RTL live search, product images & barcode scanner)
@@ -27,6 +27,8 @@ const NUMERIC_BARCODE_RE = /^\d{8,13}$/;
 const HA_VERSION_RE = /^(\d{4})\.(\d{1,2})/;
 const SCAN_COOLDOWN_MS = 2500;
 const SEARCH_DEBOUNCE_MS = 350;
+const CART_QTY_DEBOUNCE_MS = 350;
+const ADD_BTN_SUCCESS_MS = 1200;
 const SEARCH_RESULT_LIMIT = 20;
 const BARCODE_FORMATS = ["ean_13", "ean_8", "upc_a", "upc_e", "code_128"];
 
@@ -877,6 +879,7 @@ class ShufersalScannerCard extends HTMLElement {
     this._audioCtx = null;
     this._searchTimer = null;
     this._searchGen = 0;
+    this._btnTimers = new Set();
 
     this._cachedAccount = null;
     this._lastEntities = null;
@@ -927,6 +930,10 @@ class ShufersalScannerCard extends HTMLElement {
     this._stopCamera();
     this._cancelSearchDebounce();
     this._searchGen++;
+    for (const t of this._btnTimers) {
+      clearTimeout(t);
+    }
+    this._btnTimers.clear();
     if (this._audioCtx && typeof this._audioCtx.close === "function") {
       try {
         this._audioCtx.close();
@@ -974,13 +981,16 @@ class ShufersalScannerCard extends HTMLElement {
       ".btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:8px 12px;" +
       "border-radius:10px;border:1px solid var(--divider-color,rgba(127,127,127,.28));" +
       "background:var(--secondary-background-color,rgba(127,127,127,.1));color:var(--primary-text-color);" +
-      "font-size:13px;font-weight:600;cursor:pointer;min-height:40px;box-sizing:border-box;white-space:nowrap}" +
+      "font-size:13px;font-weight:600;cursor:pointer;min-height:40px;box-sizing:border-box;white-space:nowrap;" +
+      "transition:transform .08s ease,background-color .15s ease,border-color .15s ease}" +
       ".btn.primary{background:#E30613;border-color:#E30613;color:#fff}" +
+      ".btn.added-ok{background:var(--green-color,#43a047);border-color:var(--green-color,#43a047);color:#fff}" +
       ".btn.secondary{background:var(--primary-color,#03a9f4);border-color:var(--primary-color,#03a9f4);color:#fff}" +
       ".btn.checkout{min-height:32px;padding:4px 10px;font-size:12px;border-radius:9999px;" +
       "color:#E30613;border-color:rgba(227,6,19,.35);background:rgba(227,6,19,.07)}" +
       ".btn.checkout ha-icon{--mdc-icon-size:15px}" +
       ".btn[disabled],.qty-btn[disabled]{opacity:.5;cursor:not-allowed}" +
+      ".btn:active:not([disabled]),.qty-btn:active:not([disabled]),.icon-btn:active:not([disabled]){transform:scale(0.92)}" +
       ".unified-bar{display:flex;gap:8px;align-items:stretch}" +
       "@media(max-width:420px){.unified-bar{flex-wrap:wrap}}" +
       ".search-in{flex:1 1 180px;min-width:0;padding:10px 12px;border-radius:10px;" +
@@ -1656,7 +1666,13 @@ class ShufersalScannerCard extends HTMLElement {
     const qty = Math.max(1, Math.min(99, Math.trunc(Number(quantity) || 1)));
 
     if (triggerBtn) {
+      if (triggerBtn._resetTimer) {
+        clearTimeout(triggerBtn._resetTimer);
+        this._btnTimers.delete(triggerBtn._resetTimer);
+        triggerBtn._resetTimer = null;
+      }
       triggerBtn.disabled = true;
+      triggerBtn.className = "btn primary add-btn";
       triggerBtn.textContent = "מוסיף...";
     }
 
@@ -1671,16 +1687,31 @@ class ShufersalScannerCard extends HTMLElement {
       this._playTone("cart");
       this._showToast("נוסף לעגלה ✓");
       this._updateSummaryPill();
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.className = "btn primary add-btn added-ok";
+        triggerBtn.textContent = "נוסף ✓";
+        const t = setTimeout(() => {
+          this._btnTimers.delete(t);
+          if (triggerBtn._resetTimer === t) {
+            triggerBtn._resetTimer = null;
+            triggerBtn.className = "btn primary add-btn";
+            triggerBtn.textContent = "+ הוסף";
+          }
+        }, ADD_BTN_SUCCESS_MS);
+        triggerBtn._resetTimer = t;
+        this._btnTimers.add(t);
+      }
       return resp;
     } catch (err) {
       this._playTone("error");
       this._showToast(`שגיאה: ${cleanLabel(err?.message, "לא ניתן להוסיף לעגלה")}`, true);
-      return null;
-    } finally {
       if (triggerBtn) {
         triggerBtn.disabled = false;
+        triggerBtn.className = "btn primary add-btn";
         triggerBtn.textContent = "+ הוסף";
       }
+      return null;
     }
   }
 
@@ -2045,6 +2076,14 @@ class ShufersalCartCard extends HTMLElement {
     this._config = { title: DEFAULT_CART_TITLE };
     this._hass = null;
     this._selectedCodes = new Set();
+    this._optimisticQty = new Map();
+    this._pendingTimers = new Map();
+    this._inFlight = new Set();
+    this._removing = new Set();
+    this._itemGen = new Map();
+    this._inFlightGen = new Map();
+    this._serverQtyByCode = new Map();
+    this._toastTimer = null;
     this._cachedAccount = null;
     this._lastEntities = null;
     this._lastDevices = null;
@@ -2085,10 +2124,22 @@ class ShufersalCartCard extends HTMLElement {
     this._render();
   }
 
+  disconnectedCallback() {
+    for (const timerId of this._pendingTimers.values()) {
+      clearTimeout(timerId);
+    }
+    this._pendingTimers.clear();
+    if (this._toastTimer !== null) {
+      clearTimeout(this._toastTimer);
+      this._toastTimer = null;
+    }
+  }
+
   _buildDom() {
     const style = document.createElement("style");
     style.textContent =
       ":host{display:block;direction:rtl;text-align:right}" +
+      "@keyframes shufersal-spin{to{transform:rotate(360deg)}}" +
       "ha-card{padding:12px 14px;display:flex;flex-direction:column;gap:8px;direction:rtl;text-align:right;" +
       "font-family:var(--paper-font-body1_-_font-family,inherit);color:var(--primary-text-color);box-sizing:border-box}" +
       ".cart-hdr{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}" +
@@ -2101,18 +2152,21 @@ class ShufersalCartCard extends HTMLElement {
       "border:1px solid var(--divider-color,rgba(127,127,127,.22));box-sizing:border-box}" +
       ".bulk-delete-btn{display:none;align-items:center;justify-content:center;gap:5px;padding:6px 12px;" +
       "border-radius:8px;border:1px solid #E30613;background:#E30613;color:#fff;font-size:12px;font-weight:700;" +
-      "cursor:pointer;white-space:nowrap}" +
+      "cursor:pointer;white-space:nowrap;transition:transform .08s ease}" +
       ".bulk-delete-btn.visible{display:inline-flex}" +
       ".bulk-delete-btn[disabled]{opacity:.55;cursor:not-allowed}" +
-      ".cart-status{display:none;font-size:12px;padding:6px 10px;border-radius:8px;" +
-      "background:rgba(219,68,55,.12);border:1px solid rgba(219,68,55,.35);color:var(--primary-text-color)}" +
+      ".cart-status{display:none;font-size:12px;font-weight:600;padding:8px 10px;border-radius:8px;" +
+      "background:rgba(219,68,55,.14);border:1px solid var(--red-color,#db4437);color:var(--red-color,#db4437)}" +
       ".cart-status.visible{display:block}" +
       ".cart-empty{display:none;padding:18px 10px;text-align:center;font-size:13px;color:var(--secondary-text-color)}" +
       ".cart-empty.visible{display:block}" +
       ".cart-list{display:flex;flex-direction:column;gap:4px}" +
       ".cart-row{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:8px;" +
       "border:1px solid var(--divider-color,rgba(127,127,127,.18));" +
-      "background:var(--ha-card-background,var(--card-background-color,#fff));box-sizing:border-box}" +
+      "background:var(--ha-card-background,var(--card-background-color,#fff));box-sizing:border-box;" +
+      "transition:opacity .15s ease}" +
+      ".row.pending{opacity:.78}" +
+      ".row.removing{opacity:.42}" +
       ".cart-check{width:16px;height:16px;margin:0;cursor:pointer;flex-shrink:0;accent-color:#E30613}" +
       ".cart-thumb{width:36px;height:36px;border-radius:6px;overflow:hidden;flex-shrink:0;" +
       "display:flex;align-items:center;justify-content:center;" +
@@ -2127,22 +2181,31 @@ class ShufersalCartCard extends HTMLElement {
       ".ext-icon{--mdc-icon-size:12px;opacity:.55;flex-shrink:0;display:inline-flex}" +
       ".cart-attr{font-size:11px;line-height:1.25;color:var(--secondary-text-color);white-space:nowrap;" +
       "overflow:hidden;text-overflow:ellipsis}" +
+      ".cart-qty-wrap{display:inline-flex;align-items:center;gap:5px;flex-shrink:0}" +
       ".cart-qty{display:inline-flex;align-items:center;gap:2px;direction:ltr;" +
       "border:1px solid var(--divider-color,rgba(127,127,127,.25));border-radius:6px;padding:1px;flex-shrink:0}" +
       ".cart-qty-btn{width:24px;height:24px;border:none;border-radius:5px;background:transparent;" +
       "color:var(--primary-text-color);font-size:14px;font-weight:700;cursor:pointer;" +
-      "display:inline-flex;align-items:center;justify-content:center;padding:0}" +
+      "display:inline-flex;align-items:center;justify-content:center;padding:0;transition:transform .08s ease}" +
       ".cart-qty-btn[disabled]{opacity:.45;cursor:not-allowed}" +
       ".cart-qty-val{min-width:18px;text-align:center;font-size:12px;font-weight:600}" +
       ".cart-qty-readonly{font-size:12px;font-weight:600;color:var(--secondary-text-color);" +
       "padding:2px 6px;border-radius:6px;background:var(--secondary-background-color,rgba(127,127,127,.1));" +
       "white-space:nowrap;flex-shrink:0}" +
+      ".cart-spinner{width:12px;height:12px;border-radius:50%;box-sizing:border-box;" +
+      "border:2px solid var(--divider-color,rgba(127,127,127,.3));border-top-color:#E30613;" +
+      "animation:shufersal-spin .65s linear infinite;flex-shrink:0}" +
+      ".cart-removing-badge{display:inline-flex;align-items:center;padding:2px 7px;border-radius:9999px;" +
+      "font-size:11px;font-weight:700;background:rgba(227,6,19,.12);color:#E30613;" +
+      "white-space:nowrap;flex-shrink:0}" +
       ".cart-price{font-size:13px;font-weight:700;white-space:nowrap;flex-shrink:0;min-width:52px;text-align:left}" +
       ".cart-del-btn{width:26px;height:26px;border:none;border-radius:6px;background:transparent;" +
       "color:var(--secondary-text-color);font-size:13px;font-weight:700;cursor:pointer;" +
-      "display:inline-flex;align-items:center;justify-content:center;padding:0;flex-shrink:0}" +
+      "display:inline-flex;align-items:center;justify-content:center;padding:0;flex-shrink:0;" +
+      "transition:transform .08s ease}" +
       ".cart-del-btn:hover{color:#E30613;background:rgba(227,6,19,.08)}" +
       ".cart-del-btn[disabled]{opacity:.45;cursor:not-allowed}" +
+      ".cart-qty-btn:active:not([disabled]),.cart-del-btn:active:not([disabled]),.bulk-delete-btn:active:not([disabled]){transform:scale(0.92)}" +
       ".bulk-delete-btn:focus-visible,.cart-qty-btn:focus-visible,.cart-del-btn:focus-visible,.cart-name-link:focus-visible{" +
       "outline:2px solid var(--primary-color,#03a9f4);outline-offset:1px}";
 
@@ -2179,7 +2242,7 @@ class ShufersalCartCard extends HTMLElement {
 
     hdr.append(hdrStart, this._bulkDeleteBtn);
 
-    // Status error banner
+    // Status error toast
     this._statusEl = document.createElement("div");
     this._statusEl.className = "cart-status";
     this._statusEl.setAttribute("role", "alert");
@@ -2208,8 +2271,23 @@ class ShufersalCartCard extends HTMLElement {
   }
 
   _setStatus(msg) {
+    if (this._toastTimer !== null) {
+      clearTimeout(this._toastTimer);
+      this._toastTimer = null;
+    }
     this._statusEl.textContent = msg || "";
     this._statusEl.className = msg ? "cart-status visible" : "cart-status";
+    if (msg) {
+      const t = setTimeout(() => {
+        if (this._toastTimer === t) {
+          this._toastTimer = null;
+          this._statusEl.textContent = "";
+          this._statusEl.className = "cart-status";
+        }
+      }, 5000);
+      if (typeof t?.unref === "function") t.unref();
+      this._toastTimer = t;
+    }
   }
 
   _syncBulkDeleteButton() {
@@ -2221,6 +2299,27 @@ class ShufersalCartCard extends HTMLElement {
       this._bulkDeleteBtn.textContent = "מחק מסומנים (0)";
       this._bulkDeleteBtn.className = "bulk-delete-btn";
     }
+  }
+
+  _cancelPendingTimer(code) {
+    const existing = this._pendingTimers.get(code);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      this._pendingTimers.delete(code);
+    }
+  }
+
+  _getDisplayedQty(code, fallback = 1) {
+    if (this._optimisticQty.has(code)) {
+      return this._optimisticQty.get(code);
+    }
+    if (this._removing.has(code)) {
+      return 0;
+    }
+    if (this._serverQtyByCode.has(code)) {
+      return this._serverQtyByCode.get(code);
+    }
+    return fallback;
   }
 
   _createThumb(imageUrl, altText) {
@@ -2256,30 +2355,121 @@ class ShufersalCartCard extends HTMLElement {
     return box;
   }
 
-  async _setQuantity(code, newQty, triggerBtn = null) {
-    if (!this._hass || !code) return null;
+  _adjustQuantity(code, delta) {
+    if (!this._hass || !code) return;
+    const current = this._getDisplayedQty(code, 1);
+    const nextQty = Math.min(99, Math.max(0, current + delta));
+    if (nextQty === current && this._optimisticQty.has(code)) return;
+
     this._setStatus("");
-    if (triggerBtn) triggerBtn.disabled = true;
+    this._cancelPendingTimer(code);
+    const gen = (this._itemGen.get(code) || 0) + 1;
+    this._itemGen.set(code, gen);
+
+    this._optimisticQty.set(code, nextQty);
+    if (nextQty === 0) {
+      this._removing.add(code);
+    } else {
+      this._removing.delete(code);
+    }
+
+    this._render(true);
+
+    const timerId = setTimeout(() => {
+      this._pendingTimers.delete(code);
+      this._commitQuantity(code, nextQty, gen);
+    }, CART_QTY_DEBOUNCE_MS);
+    this._pendingTimers.set(code, timerId);
+  }
+
+  async _commitQuantity(code, targetQty, gen) {
+    if (!this._hass || !code || this.isConnected === false) return null;
+    if (gen !== this._itemGen.get(code)) return null;
+
+    this._inFlightGen.set(code, gen);
+    this._inFlight.add(code);
+    this._render(true);
+
     try {
       const entryId = this._resolveEntryId();
-      return await callServiceWithResponse(this._hass, DOMAIN, "add_to_cart", {
-        product_code: code,
-        quantity: Math.max(1, Math.min(99, Math.trunc(newQty))),
-        increment: false,
-        ...(entryId ? { entry_id: entryId } : {}),
-      });
+      if (targetQty > 0) {
+        const resp = await callServiceWithResponse(this._hass, DOMAIN, "add_to_cart", {
+          product_code: code,
+          quantity: Math.max(1, Math.min(99, Math.trunc(targetQty))),
+          increment: false,
+          ...(entryId ? { entry_id: entryId } : {}),
+        });
+        if (this._inFlightGen.get(code) === gen) {
+          this._inFlight.delete(code);
+        }
+        if (gen === this._itemGen.get(code) && this._serverQtyByCode.get(code) === targetQty) {
+          this._optimisticQty.delete(code);
+        }
+        if (this.isConnected !== false) this._render(true);
+        return resp;
+      }
+
+      const resp = await callServiceWithResponse(
+        this._hass,
+        DOMAIN,
+        "remove_from_cart",
+        {
+          product_codes: [code],
+          ...(entryId ? { entry_id: entryId } : {}),
+        },
+        false
+      );
+      if (this._inFlightGen.get(code) === gen) {
+        this._inFlight.delete(code);
+      }
+      if (gen === this._itemGen.get(code)) {
+        this._selectedCodes.delete(code);
+        if (!this._serverQtyByCode.has(code)) {
+          this._removing.delete(code);
+          this._optimisticQty.delete(code);
+        }
+        this._syncBulkDeleteButton();
+      }
+      if (this.isConnected !== false) this._render(true);
+      return resp;
     } catch (err) {
-      this._setStatus(`שגיאה בעדכון כמות: ${cleanLabel(err?.message, "שגיאה לא ידועה")}`);
+      if (this._inFlightGen.get(code) === gen) {
+        this._inFlight.delete(code);
+      }
+      if (gen === this._itemGen.get(code)) {
+        this._optimisticQty.delete(code);
+        this._removing.delete(code);
+        if (this.isConnected !== false) {
+          const prefix = targetQty > 0 ? "שגיאה בעדכון כמות" : "שגיאה במחיקה מהעגלה";
+          this._setStatus(`${prefix}: ${cleanLabel(err?.message, "שגיאה לא ידועה")}`);
+          this._render(true);
+        }
+      }
       return null;
-    } finally {
-      if (triggerBtn) triggerBtn.disabled = false;
     }
   }
 
   async _removeProducts(codes, triggerBtn = null) {
     if (!this._hass || !Array.isArray(codes) || !codes.length) return null;
+    const cleanCodes = codes.map((c) => cleanLabel(c, "")).filter(Boolean);
+    if (!cleanCodes.length) return null;
+
     this._setStatus("");
+    const gens = new Map();
+    for (const c of cleanCodes) {
+      this._cancelPendingTimer(c);
+      const gen = (this._itemGen.get(c) || 0) + 1;
+      this._itemGen.set(c, gen);
+      this._inFlightGen.set(c, gen);
+      gens.set(c, gen);
+      this._optimisticQty.delete(c);
+      this._removing.add(c);
+      this._inFlight.add(c);
+    }
     if (triggerBtn) triggerBtn.disabled = true;
+
+    this._render(true);
+
     try {
       const entryId = this._resolveEntryId();
       const resp = await callServiceWithResponse(
@@ -2287,18 +2477,41 @@ class ShufersalCartCard extends HTMLElement {
         DOMAIN,
         "remove_from_cart",
         {
-          product_codes: codes,
+          product_codes: cleanCodes,
           ...(entryId ? { entry_id: entryId } : {}),
         },
         false
       );
-      for (const c of codes) {
-        this._selectedCodes.delete(c);
+      for (const c of cleanCodes) {
+        const gen = gens.get(c);
+        if (this._inFlightGen.get(c) === gen) {
+          this._inFlight.delete(c);
+        }
+        if (gen === this._itemGen.get(c)) {
+          this._selectedCodes.delete(c);
+          if (!this._serverQtyByCode.has(c)) {
+            this._removing.delete(c);
+          }
+        }
       }
       this._syncBulkDeleteButton();
+      if (this.isConnected !== false) this._render(true);
       return resp;
     } catch (err) {
-      this._setStatus(`שגיאה במחיקה מהעגלה: ${cleanLabel(err?.message, "שגיאה לא ידועה")}`);
+      for (const c of cleanCodes) {
+        const gen = gens.get(c);
+        if (this._inFlightGen.get(c) === gen) {
+          this._inFlight.delete(c);
+        }
+        if (gen === this._itemGen.get(c)) {
+          this._removing.delete(c);
+          this._optimisticQty.delete(c);
+        }
+      }
+      if (this.isConnected !== false) {
+        this._setStatus(`שגיאה במחיקה מהעגלה: ${cleanLabel(err?.message, "שגיאה לא ידועה")}`);
+        this._render(true);
+      }
       return null;
     } finally {
       if (triggerBtn) triggerBtn.disabled = false;
@@ -2308,9 +2521,10 @@ class ShufersalCartCard extends HTMLElement {
   async _removeSelected() {
     const selected = Array.from(this._selectedCodes);
     if (!selected.length) return null;
+    const prevRows = Array.from(this._listEl.children);
     const res = await this._removeProducts(selected, this._bulkDeleteBtn);
     if (this._selectedCodes.size === 0) {
-      for (const row of this._listEl.children) {
+      for (const row of [...prevRows, ...this._listEl.children]) {
         const first = row.children?.[0];
         if (first && first.tagName === "INPUT") {
           first.checked = false;
@@ -2320,7 +2534,7 @@ class ShufersalCartCard extends HTMLElement {
     return res;
   }
 
-  _render() {
+  _render(force = false) {
     const hass = this._hass;
     if (!hass) return;
 
@@ -2342,7 +2556,9 @@ class ShufersalCartCard extends HTMLElement {
     const states = hass.states || {};
     const stateObj = entityId && Object.hasOwn(states, entityId) ? states[entityId] : undefined;
 
-    if (entityId === this._lastCartEntityId && stateObj === this._lastCartStateObj && this._renderCount > 0) {
+    const stateChanged =
+      entityId !== this._lastCartEntityId || stateObj !== this._lastCartStateObj;
+    if (!force && !stateChanged && this._renderCount > 0) {
       return;
     }
     this._lastCartEntityId = entityId;
@@ -2352,9 +2568,31 @@ class ShufersalCartCard extends HTMLElement {
     const rawLines = Array.isArray(stateObj?.attributes?.lines) ? stateObj.attributes.lines : [];
     const lines = rawLines.filter((line) => line && typeof line === "object" && cleanLabel(line.code, ""));
 
-    const liveCodes = new Set(lines.map((l) => cleanLabel(l.code, "")));
+    const liveCodes = new Set();
+    this._serverQtyByCode.clear();
+    for (const l of lines) {
+      const c = cleanLabel(l.code, "");
+      liveCodes.add(c);
+      const qn = Number(l.quantity);
+      const q = Number.isFinite(qn) && qn > 0 ? qn : 1;
+      this._serverQtyByCode.set(c, Math.max(1, Math.trunc(q)));
+    }
+
     for (const c of Array.from(this._selectedCodes)) {
       if (!liveCodes.has(c)) this._selectedCodes.delete(c);
+    }
+
+    if (stateChanged) {
+      for (const c of Array.from(this._optimisticQty.keys())) {
+        if (!this._pendingTimers.has(c) && !this._inFlight.has(c)) {
+          this._optimisticQty.delete(c);
+        }
+      }
+      for (const c of Array.from(this._removing)) {
+        if (!liveCodes.has(c) || (!this._pendingTimers.has(c) && !this._inFlight.has(c))) {
+          this._removing.delete(c);
+        }
+      }
     }
 
     this._countBadge.textContent = String(lines.length);
@@ -2377,15 +2615,20 @@ class ShufersalCartCard extends HTMLElement {
       const qtyNum = Number(line.quantity);
       const qty = Number.isFinite(qtyNum) && qtyNum > 0 ? qtyNum : 1;
       const intQty = Math.max(1, Math.trunc(qty));
+      const displayedQty = this._optimisticQty.has(code) ? this._optimisticQty.get(code) : intQty;
+      const isRemoving = this._removing.has(code);
+      const isPending = this._inFlight.has(code) && !isRemoving;
+      const lockRemoveControls = isRemoving && !this._pendingTimers.has(code);
 
       const row = document.createElement("div");
-      row.className = "cart-row";
+      row.className = `cart-row row${isRemoving ? " removing" : isPending ? " pending" : ""}`;
 
       // 1. Checkbox
       const cb = document.createElement("input");
       cb.type = "checkbox";
       cb.className = "cart-check";
       cb.checked = this._selectedCodes.has(code);
+      cb.disabled = isRemoving;
       cb.setAttribute("aria-label", `בחר ${name}`);
       cb.addEventListener("change", () => {
         if (cb.checked) {
@@ -2441,8 +2684,10 @@ class ShufersalCartCard extends HTMLElement {
         info.appendChild(attrEl);
       }
 
-      // 4. Compact quantity controls (for BY_UNIT) or read-only qty
-      let qtyNode;
+      // 4. Compact quantity controls (for BY_UNIT) or read-only qty + pending spinner / removing badge
+      const qtyWrap = document.createElement("div");
+      qtyWrap.className = "cart-qty-wrap";
+
       if (isByUnit) {
         const stepper = document.createElement("div");
         stepper.className = "cart-qty";
@@ -2452,34 +2697,44 @@ class ShufersalCartCard extends HTMLElement {
         decBtn.className = "cart-qty-btn cart-qty-dec";
         decBtn.setAttribute("aria-label", "הפחת כמות");
         decBtn.textContent = "-";
+        decBtn.disabled = lockRemoveControls;
         decBtn.addEventListener("click", () => {
-          if (intQty > 1) {
-            this._setQuantity(code, intQty - 1, decBtn);
-          } else {
-            this._removeProducts([code], decBtn);
-          }
+          this._adjustQuantity(code, -1);
         });
 
         const qtyVal = document.createElement("span");
         qtyVal.className = "cart-qty-val";
-        qtyVal.textContent = String(intQty);
+        qtyVal.textContent = String(displayedQty);
 
         const incBtn = document.createElement("button");
         incBtn.type = "button";
         incBtn.className = "cart-qty-btn cart-qty-inc";
         incBtn.setAttribute("aria-label", "הוסף כמות");
         incBtn.textContent = "+";
+        incBtn.disabled = lockRemoveControls;
         incBtn.addEventListener("click", () => {
-          this._setQuantity(code, Math.min(99, intQty + 1), incBtn);
+          this._adjustQuantity(code, 1);
         });
 
         stepper.append(decBtn, qtyVal, incBtn);
-        qtyNode = stepper;
+        qtyWrap.appendChild(stepper);
       } else {
         const ro = document.createElement("span");
         ro.className = "cart-qty-readonly";
         ro.textContent = String(qty);
-        qtyNode = ro;
+        qtyWrap.appendChild(ro);
+      }
+
+      if (isPending) {
+        const spinner = document.createElement("span");
+        spinner.className = "cart-spinner";
+        spinner.setAttribute("aria-hidden", "true");
+        qtyWrap.appendChild(spinner);
+      } else if (isRemoving) {
+        const remBadge = document.createElement("span");
+        remBadge.className = "cart-removing-badge";
+        remBadge.textContent = "מוחק...";
+        qtyWrap.appendChild(remBadge);
       }
 
       // 5. Line price (₪)
@@ -2493,11 +2748,12 @@ class ShufersalCartCard extends HTMLElement {
       delBtn.className = "cart-del-btn";
       delBtn.setAttribute("aria-label", `הסר ${name}`);
       delBtn.textContent = "✕";
+      delBtn.disabled = isRemoving;
       delBtn.addEventListener("click", () => {
         this._removeProducts([code], delBtn);
       });
 
-      row.append(cb, thumb, info, qtyNode, priceEl, delBtn);
+      row.append(cb, thumb, info, qtyWrap, priceEl, delBtn);
       this._listEl.appendChild(row);
     }
   }
@@ -2956,6 +3212,8 @@ if (typeof window !== "undefined" && typeof customElements !== "undefined") {
 }
 
 export {
+  ADD_BTN_SUCCESS_MS,
+  CART_QTY_DEBOUNCE_MS,
   DEFAULT_CART_TITLE,
   DEFAULT_SCANNER_TITLE,
   DOCS_URL,
