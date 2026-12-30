@@ -5,7 +5,7 @@ from __future__ import annotations
 from homeassistant.const import Platform
 
 DOMAIN = "shufersal"
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 
 FRONTEND_URL_BASE = "/shufersal"
 FRONTEND_MODULE = "shufersal-dashboard.js"

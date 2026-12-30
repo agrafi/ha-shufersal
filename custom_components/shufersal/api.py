@@ -1020,6 +1020,41 @@ class ShufersalApiClient:
             lines = await self.async_get_cart_lines()
 
         by_code = {line.product_code: line for line in lines}
+        missing = [
+            code
+            for code, qty in items
+            if (by_code.get(code) is None or by_code[code].quantity < int(qty))
+        ]
+        if missing:
+            # Refresh `<meta name="_csrf">` from `/A` and retry once (Hybris POSTs can
+            # silently return HTTP 200 without mutating when CSRFToken is stale after idle).
+            await self._request(
+                "GET",
+                self._endpoint("/A"),
+                headers={"Accept": "text/html, */*"},
+            )
+            fresh_token = self._csrf_token or self._get_csrf_token() or ""
+            retry_headers = {
+                "X-Requested-With": "XMLHttpRequest",
+                "Origin": self._base_url,
+                "Referer": self._endpoint("/A"),
+                "Content-Type": "application/json",
+                "Accept": "text/html, */*",
+            }
+            if fresh_token:
+                retry_headers["csrftoken"] = fresh_token
+            retry_status, _retry_url, retry_body = await self._request(
+                "POST",
+                url,
+                headers=retry_headers,
+                json_body=payload,
+            )
+            if retry_status == 200:
+                lines = parse_cart_lines(retry_body)
+                if not lines:
+                    lines = await self.async_get_cart_lines()
+                by_code = {line.product_code: line for line in lines}
+
         for code, qty in items:
             line = by_code.get(code)
             if line is None or line.quantity < int(qty):
